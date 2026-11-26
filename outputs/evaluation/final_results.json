@@ -1,0 +1,37 @@
+{
+  "dataset": "D:\\Projects\\Signtenature Mobile App\\datasets\\processed\\synthetic",
+  "writers": {
+    "train": 4,
+    "val": 2,
+    "test": 2
+  },
+  "synthetic_fallback": false,
+  "trained": false,
+  "aggregation": "mean",
+  "thresholds": {
+    "acceptThreshold": 1.02,
+    "rejectThreshold": 0.98,
+    "aggregation": "mean",
+    "note": "Calibrated on validation writers only."
+  },
+  "test_metrics": {
+    "far": 0.0,
+    "frr": 1.0,
+    "eer": 0.55,
+    "auc": 0.45,
+    "review_rate": 1.0,
+    "confusion": [
+      [
+        0,
+        6
+      ],
+      [
+        0,
+        10
+      ]
+    ],
+    "trials": 16
+  },
+  "onnx_max_abs_error": 2.9802322387695312e-08,
+  "onnx_model_bytes": 9479369
+}

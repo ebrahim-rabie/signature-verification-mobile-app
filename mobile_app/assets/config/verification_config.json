@@ -1,0 +1,6 @@
+{
+  "acceptThreshold": 0.80,
+  "rejectThreshold": 0.65,
+  "aggregation": "mean",
+  "note": "Example values only. Replace with validation-calibrated thresholds from Signature_Verification_Model.ipynb before demonstration."
+}

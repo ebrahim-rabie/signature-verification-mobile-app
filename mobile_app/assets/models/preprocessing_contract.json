@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "inputSize": 224,
+  "channels": 3,
+  "colorOrder": "RGB",
+  "grayscale": "Rec.601 luma from RGB",
+  "backgroundCorrection": "divide grayscale by Gaussian-blurred grayscale (sigma 15), clip 0-255",
+  "denoising": "median blur kernel 3",
+  "binarization": "Otsu threshold on corrected grayscale",
+  "crop": "tight stroke bounding box plus 12 percent margin, clamped to image",
+  "resize": "preserve aspect ratio, bicubic, letterbox with mean background value",
+  "pixelRange": [0.0, 1.0],
+  "normalization": "mean 0.5, std 0.5 per channel",
+  "tensorLayout": "NCHW float32",
+  "embeddingDimension": 128,
+  "l2Normalized": true
+}
