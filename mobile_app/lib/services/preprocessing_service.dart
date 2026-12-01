@@ -3,7 +3,7 @@ import 'dart:ui' as ui;
 
 class PreprocessingService {
   static const int minimumBytes = 2048;
-  static const int minimumDimension = 64;
+  static const int minimumDimension = 48;
 
   Future<String?> checkQuality(String path) async {
     final file = File(path);

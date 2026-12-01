@@ -1,17 +1,14 @@
-# signature_verification
+# Signature Verification Flutter App
 
-A new Flutter project.
+The Flutter app captures or imports three reference signatures, checks their consistency, then verifies a fourth image against the CEDAR-trained embedding model. The references stay in memory for the current session.
 
-## Getting Started
+The Flutter UI and session flow use the TFLite configuration in `assets/config/verification_config.json`. On Android, a method channel sends image paths to a native LiteRT interpreter and OpenCV preprocessor. The model expects grayscale 128x128 NHWC float32 inputs normalized to `[-1, 1]`.
 
-This project is a starting point for a Flutter application.
+## Run
 
-A few resources to get you started if this is your first Flutter project:
+```sh
+flutter pub get
+flutter run
+```
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+The app works offline after installation. It uses the model bundled at `assets/models/signature_encoder.tflite`.

@@ -40,7 +40,8 @@ android {
 }
 
 dependencies {
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("com.google.ai.edge.litert:litert:1.4.2")
+    implementation("org.opencv:opencv:4.13.0")
 }
 
 flutter {

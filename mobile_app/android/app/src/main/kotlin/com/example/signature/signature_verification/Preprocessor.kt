@@ -1,191 +1,198 @@
 package com.example.signature.signature_verification
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
+import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfDouble
+import org.opencv.core.Rect
+import org.opencv.core.Scalar
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 object Preprocessor {
-    const val INPUT_SIZE = 224
-    private const val BACKGROUND_RADIUS = 15
-    private const val CROP_MARGIN = 0.12f
-    private const val MIN_DIMENSION = 64
-    private const val MIN_INK_RATIO = 1f / 2000f
+    const val INPUT_SIZE = 128
+    private const val MAX_SIDE = 1600
+    private const val MIN_SIDE = 48
+    private const val CROP_MARGIN = 0.08
+    private const val MIN_COMPONENT_AREA = 12
+    private const val MIN_INK_RATIO = 0.0004
+    private const val MIN_LAPLACIAN_VARIANCE = 8.0
 
-    fun preprocess(bitmap: Bitmap): Pair<FloatArray, String?> {
-        val width = bitmap.width
-        val height = bitmap.height
-        if (width < MIN_DIMENSION || height < MIN_DIMENSION) {
-            return Pair(FloatArray(0), "Image resolution is too low. Please recapture.")
+    data class Result(val tensor: FloatArray?, val qualityError: String?)
+
+    fun preprocess(bitmap: Bitmap): Result {
+        if (bitmap.width < MIN_SIDE || bitmap.height < MIN_SIDE) {
+            return Result(null, "Image resolution is too low. Please recapture.")
         }
 
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        val gray = FloatArray(width * height)
-        for (i in pixels.indices) {
-            val red = (pixels[i] shr 16) and 0xFF
-            val green = (pixels[i] shr 8) and 0xFF
-            val blue = pixels[i] and 0xFF
-            gray[i] = 0.299f * red + 0.587f * green + 0.114f * blue
-        }
+        val allocated = mutableListOf<Mat>()
+        fun mat(): Mat = Mat().also(allocated::add)
 
-        val background = boxBlur(gray, width, height, BACKGROUND_RADIUS)
-        val corrected = FloatArray(width * height)
-        for (i in gray.indices) {
-            corrected[i] = (gray[i] / maxOf(1f, background[i]) * 255f).coerceIn(0f, 255f)
-        }
-        val denoised = median3(corrected, width, height)
-        val threshold = otsu(denoised)
+        try {
+            val rgba = mat()
+            Utils.bitmapToMat(bitmap, rgba)
+            val gray = mat()
+            Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
-        val ink = BooleanArray(width * height)
-        var inkCount = 0
-        for (i in denoised.indices) {
-            ink[i] = denoised[i] < threshold
-            if (ink[i]) inkCount++
-        }
-        if (inkCount < width * height * MIN_INK_RATIO) {
-            return Pair(FloatArray(0), "Signature appears empty. Please recapture.")
-        }
-
-        var minX = width
-        var minY = height
-        var maxX = -1
-        var maxY = -1
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                if (ink[y * width + x]) {
-                    minX = min(minX, x)
-                    minY = min(minY, y)
-                    maxX = max(maxX, x)
-                    maxY = max(maxY, y)
-                }
+            var workingGray = gray
+            val longestSide = max(gray.cols(), gray.rows())
+            if (longestSide > MAX_SIDE) {
+                val scale = MAX_SIDE.toDouble() / longestSide
+                val targetWidth = max(1, (gray.cols() * scale).toInt())
+                val targetHeight = max(1, (gray.rows() * scale).toInt())
+                workingGray = mat()
+                Imgproc.resize(
+                    gray,
+                    workingGray,
+                    Size(targetWidth.toDouble(), targetHeight.toDouble()),
+                    0.0,
+                    0.0,
+                    Imgproc.INTER_AREA,
+                )
             }
-        }
 
-        val binaryPixels = IntArray(width * height)
-        for (i in ink.indices) {
-            val value = if (ink[i]) 0 else 255
-            binaryPixels[i] = (0xFF shl 24) or (value shl 16) or (value shl 8) or value
-        }
-        val binaryBitmap = Bitmap.createBitmap(binaryPixels, width, height, Bitmap.Config.ARGB_8888)
-
-        val boxWidth = maxX - minX + 1
-        val boxHeight = maxY - minY + 1
-        val marginX = max(2, (boxWidth * CROP_MARGIN).toInt())
-        val marginY = max(2, (boxHeight * CROP_MARGIN).toInt())
-        val x0 = max(0, minX - marginX)
-        val y0 = max(0, minY - marginY)
-        val x1 = min(width - 1, maxX + marginX)
-        val y1 = min(height - 1, maxY + marginY)
-        val cropped = Bitmap.createBitmap(binaryBitmap, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
-
-        val canvasBitmap = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(canvasBitmap)
-        canvas.drawColor(Color.WHITE)
-        val scale = min(
-            INPUT_SIZE.toFloat() / cropped.width,
-            INPUT_SIZE.toFloat() / cropped.height,
-        )
-        val scaledWidth = max(1, (cropped.width * scale).toInt())
-        val scaledHeight = max(1, (cropped.height * scale).toInt())
-        val scaled = Bitmap.createScaledBitmap(cropped, scaledWidth, scaledHeight, true)
-        canvas.drawBitmap(scaled, (INPUT_SIZE - scaledWidth) / 2f, (INPUT_SIZE - scaledHeight) / 2f, null)
-
-        val finalPixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-        canvasBitmap.getPixels(finalPixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-        val plane = INPUT_SIZE * INPUT_SIZE
-        val tensor = FloatArray(3 * plane)
-        for (y in 0 until INPUT_SIZE) {
-            for (x in 0 until INPUT_SIZE) {
-                val value = ((finalPixels[y * INPUT_SIZE + x] shr 16) and 0xFF) / 255f
-                val normalized = (value - 0.5f) / 0.5f
-                val index = y * INPUT_SIZE + x
-                tensor[index] = normalized
-                tensor[plane + index] = normalized
-                tensor[2 * plane + index] = normalized
+            val laplacian = mat()
+            Imgproc.Laplacian(workingGray, laplacian, CvType.CV_64F)
+            val laplacianMean = MatOfDouble().also(allocated::add)
+            val laplacianStdDev = MatOfDouble().also(allocated::add)
+            Core.meanStdDev(laplacian, laplacianMean, laplacianStdDev)
+            val deviation = laplacianStdDev.get(0, 0)?.firstOrNull() ?: 0.0
+            if (deviation * deviation < MIN_LAPLACIAN_VARIANCE) {
+                return Result(
+                    null,
+                    "Photo is blurry. Hold the phone steady and recapture.",
+                )
             }
-        }
-        return Pair(tensor, null)
-    }
 
-    private fun boxBlur(source: FloatArray, width: Int, height: Int, radius: Int): FloatArray {
-        val stride = width + 1
-        val integral = FloatArray((height + 1) * stride)
-        for (y in 0 until height) {
-            var rowSum = 0f
-            for (x in 0 until width) {
-                rowSum += source[y * width + x]
-                integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + rowSum
-            }
-        }
-        val output = FloatArray(source.size)
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val left = max(0, x - radius)
-                val right = min(width - 1, x + radius)
-                val top = max(0, y - radius)
-                val bottom = min(height - 1, y + radius)
-                val sum = integral[(bottom + 1) * stride + right + 1] -
-                    integral[top * stride + right + 1] -
-                    integral[(bottom + 1) * stride + left] +
-                    integral[top * stride + left]
-                output[y * width + x] = sum / ((right - left + 1) * (bottom - top + 1))
-            }
-        }
-        return output
-    }
+            val background = mat()
+            val dilationKernel = Imgproc.getStructuringElement(
+                Imgproc.MORPH_RECT,
+                Size(5.0, 5.0),
+            ).also(allocated::add)
+            Imgproc.dilate(workingGray, background, dilationKernel)
 
-    private fun median3(source: FloatArray, width: Int, height: Int): FloatArray {
-        val output = FloatArray(source.size)
-        val window = FloatArray(9)
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                var index = 0
-                for (dy in -1..1) {
-                    for (dx in -1..1) {
-                        val yy = min(height - 1, max(0, y + dy))
-                        val xx = min(width - 1, max(0, x + dx))
-                        window[index++] = source[yy * width + xx]
-                    }
-                }
-                java.util.Arrays.sort(window)
-                output[y * width + x] = window[4]
-            }
-        }
-        return output
-    }
+            val blurKernel = max(21, max(workingGray.cols(), workingGray.rows()) / 40)
+                .let { if (it % 2 == 0) it + 1 else it }
+            val normalizedBackground = mat()
+            Imgproc.medianBlur(background, normalizedBackground, blurKernel)
+            val normalized = mat()
+            Core.divide(workingGray, normalizedBackground, normalized, 255.0, CvType.CV_8U)
 
-    private fun otsu(data: FloatArray): Int {
-        val histogram = IntArray(256)
-        for (value in data) {
-            histogram[value.toInt().coerceIn(0, 255)]++
-        }
-        val total = data.size
-        var globalSum = 0.0
-        for (level in 0..255) {
-            globalSum += level * histogram[level]
-        }
-        var weightBackground = 0
-        var sumBackground = 0.0
-        var bestVariance = -1.0
-        var bestThreshold = 127
-        for (level in 0..255) {
-            weightBackground += histogram[level]
-            if (weightBackground == 0) continue
-            val weightForeground = total - weightBackground
-            if (weightForeground == 0) break
-            sumBackground += level * histogram[level]
-            val meanBackground = sumBackground / weightBackground
-            val meanForeground = (globalSum - sumBackground) / weightForeground
-            val difference = meanBackground - meanForeground
-            val variance = weightBackground.toDouble() * weightForeground * difference * difference
-            if (variance > bestVariance) {
-                bestVariance = variance
-                bestThreshold = level
+            val binary = mat()
+            val threshold = Imgproc.threshold(
+                normalized,
+                binary,
+                0.0,
+                255.0,
+                Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU,
+            )
+            val ink = mat()
+            Core.compare(normalized, Scalar(threshold), ink, Core.CMP_LT)
+
+            val labels = mat()
+            val stats = mat()
+            val centroids = mat()
+            val componentCount = Imgproc.connectedComponentsWithStats(
+                ink,
+                labels,
+                stats,
+                centroids,
+                8,
+                CvType.CV_32S,
+            )
+            val keptInk = mat()
+            keptInk.create(workingGray.rows(), workingGray.cols(), CvType.CV_8UC1)
+            keptInk.setTo(Scalar(0.0))
+            val componentMask = mat()
+            var left = workingGray.cols()
+            var top = workingGray.rows()
+            var right = -1
+            var bottom = -1
+            for (component in 1 until componentCount) {
+                val area = stats.get(component, Imgproc.CC_STAT_AREA)?.firstOrNull()?.toInt() ?: 0
+                if (area < MIN_COMPONENT_AREA) continue
+                val x = stats.get(component, Imgproc.CC_STAT_LEFT)?.firstOrNull()?.toInt() ?: continue
+                val y = stats.get(component, Imgproc.CC_STAT_TOP)?.firstOrNull()?.toInt() ?: continue
+                val width = stats.get(component, Imgproc.CC_STAT_WIDTH)?.firstOrNull()?.toInt() ?: continue
+                val height = stats.get(component, Imgproc.CC_STAT_HEIGHT)?.firstOrNull()?.toInt() ?: continue
+                Core.compare(labels, Scalar(component.toDouble()), componentMask, Core.CMP_EQ)
+                Core.bitwise_or(keptInk, componentMask, keptInk)
+                left = min(left, x)
+                top = min(top, y)
+                right = max(right, x + width - 1)
+                bottom = max(bottom, y + height - 1)
             }
+
+            val inkCount = Core.countNonZero(keptInk)
+            if (inkCount < MIN_INK_RATIO * keptInk.total()) {
+                return Result(null, "Signature appears empty. Please recapture.")
+            }
+
+            val marginX = max(2, ((right - left + 1) * CROP_MARGIN).roundToInt())
+            val marginY = max(2, ((bottom - top + 1) * CROP_MARGIN).roundToInt())
+            val x0 = max(0, left - marginX)
+            val y0 = max(0, top - marginY)
+            val x1 = min(workingGray.cols() - 1, right + marginX)
+            val y1 = min(workingGray.rows() - 1, bottom + marginY)
+            val cropRect = Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+
+            val maskKernel = Imgproc.getStructuringElement(
+                Imgproc.MORPH_RECT,
+                Size(3.0, 3.0),
+            ).also(allocated::add)
+            val expandedInk = mat()
+            Imgproc.dilate(keptInk, expandedInk, maskKernel)
+            val expandedCrop = expandedInk.submat(cropRect).also(allocated::add)
+            val normalizedCrop = normalized.submat(cropRect).also(allocated::add)
+            val darkPixels = mat()
+            Core.compare(normalizedCrop, Scalar(threshold), darkPixels, Core.CMP_LT)
+            val finalMask = mat()
+            Core.bitwise_and(expandedCrop, darkPixels, finalMask)
+            val whitenedCrop = mat()
+            whitenedCrop.create(cropRect.height, cropRect.width, CvType.CV_8UC1)
+            whitenedCrop.setTo(Scalar(255.0))
+            normalizedCrop.copyTo(whitenedCrop, finalMask)
+
+            val scale = INPUT_SIZE.toDouble() / max(whitenedCrop.cols(), whitenedCrop.rows())
+            val resizedWidth = max(1, (whitenedCrop.cols() * scale).roundToInt())
+            val resizedHeight = max(1, (whitenedCrop.rows() * scale).roundToInt())
+            val resized = mat()
+            Imgproc.resize(
+                whitenedCrop,
+                resized,
+                Size(resizedWidth.toDouble(), resizedHeight.toDouble()),
+                0.0,
+                0.0,
+                Imgproc.INTER_AREA,
+            )
+            val canvas = mat()
+            canvas.create(INPUT_SIZE, INPUT_SIZE, CvType.CV_8UC1)
+            canvas.setTo(Scalar(255.0))
+            val xOffset = (INPUT_SIZE - resizedWidth) / 2
+            val yOffset = (INPUT_SIZE - resizedHeight) / 2
+            val canvasRegion = canvas.submat(
+                Rect(xOffset, yOffset, resizedWidth, resizedHeight),
+            ).also(allocated::add)
+            resized.copyTo(canvasRegion)
+
+            val pixels = ByteArray(INPUT_SIZE * INPUT_SIZE)
+            canvas.get(0, 0, pixels)
+            val tensor = FloatArray(pixels.size) { index ->
+                ((pixels[index].toInt() and 0xFF) / 127.5f) - 1.0f
+            }
+            return Result(tensor, null)
+        } catch (error: Exception) {
+            return Result(
+                null,
+                error.message ?: "Image preprocessing failed. Please recapture.",
+            )
+        } finally {
+            allocated.asReversed().forEach { it.release() }
         }
-        return bestThreshold
     }
 }

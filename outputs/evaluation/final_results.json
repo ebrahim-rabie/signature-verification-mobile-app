@@ -1,37 +1,121 @@
 {
-  "dataset": "D:\\Projects\\Signtenature Mobile App\\datasets\\processed\\synthetic",
-  "writers": {
-    "train": 4,
-    "val": 2,
-    "test": 2
+  "dataset": {
+    "source": "shreelakshmigp/cedardataset",
+    "kind": "cedar",
+    "path": "D:\\Projects\\Signtenature Mobile App\\datasets\\raw\\CEDAR",
+    "images": 2640,
+    "writers": {
+      "test": 8,
+      "val": 11,
+      "train": 36
+    }
   },
-  "synthetic_fallback": false,
-  "trained": false,
-  "aggregation": "mean",
-  "thresholds": {
-    "acceptThreshold": 1.02,
-    "rejectThreshold": 0.98,
-    "aggregation": "mean",
-    "note": "Calibrated on validation writers only."
+  "pretrained_backbone": true,
+  "model_comparison": [
+    {
+      "system": "HOG baseline",
+      "aggregation": "min",
+      "threshold": 0.1946,
+      "val_eer": 0.1905,
+      "test_eer_oracle": 0.2019,
+      "far": 0.0276,
+      "frr": 0.397,
+      "accuracy": 0.8,
+      "balanced_accuracy": 0.7877,
+      "auc": 0.8765
+    },
+    {
+      "system": "Encoder (untrained head)",
+      "aggregation": "min",
+      "threshold": 0.0811,
+      "val_eer": 0.2305,
+      "test_eer_oracle": 0.208,
+      "far": 0.1385,
+      "frr": 0.3042,
+      "accuracy": 0.7842,
+      "balanced_accuracy": 0.7786,
+      "auc": 0.8648
+    },
+    {
+      "system": "Siamese MobileNetV3 (trained)",
+      "aggregation": "min",
+      "threshold": 0.2102,
+      "val_eer": 0.1731,
+      "test_eer_oracle": 0.2072,
+      "far": 0.1979,
+      "frr": 0.2196,
+      "accuracy": 0.7919,
+      "balanced_accuracy": 0.7912,
+      "auc": 0.8833
+    }
+  ],
+  "selected": {
+    "aggregation": "min",
+    "threshold": 0.21016496419906616,
+    "consistency_threshold": 0.5009900331497192,
+    "tflite_variant": "float16"
   },
-  "test_metrics": {
-    "far": 0.0,
-    "frr": 1.0,
-    "eer": 0.55,
-    "auc": 0.45,
-    "review_rate": 1.0,
-    "confusion": [
-      [
-        0,
-        6
-      ],
-      [
-        0,
-        10
-      ]
-    ],
-    "trials": 16
+  "test_metrics_at_validation_threshold": {
+    "far": 0.19791666666666666,
+    "frr": 0.21964285714285714,
+    "accuracy": 0.7919444444444445,
+    "balanced_accuracy": 0.7912202380952381,
+    "auc": 0.8832921006944444,
+    "test_eer_oracle": 0.20721726190476192
   },
-  "onnx_max_abs_error": 2.9802322387695312e-08,
-  "onnx_model_bytes": 9479369
+  "consistency_check": [
+    {
+      "reference set": "clean",
+      "warning rate": 0.0875,
+      "outlier correctly identified": NaN,
+      "mean consistency score (mean pairwise dist)": 0.2159000039100647,
+      "sets": 800
+    },
+    {
+      "reference set": "other_writer",
+      "warning rate": 0.9162,
+      "outlier correctly identified": 0.9738,
+      "mean consistency score (mean pairwise dist)": 0.6567999720573425,
+      "sets": 800
+    },
+    {
+      "reference set": "bad_photo",
+      "warning rate": 1.0,
+      "outlier correctly identified": 0.9988,
+      "mean consistency score (mean pairwise dist)": 0.8162000179290771,
+      "sets": 800
+    }
+  ],
+  "tflite": [
+    {
+      "variant": "float32",
+      "size_KB": 3956.1,
+      "latency_ms (desktop CPU)": 1.92,
+      "max |emb diff| vs Keras": 0.0,
+      "test EER (oracle)": 0.2072,
+      "FAR @ Keras thr": 0.1979,
+      "FRR @ Keras thr": 0.2196,
+      "accuracy @ Keras thr": 0.7919
+    },
+    {
+      "variant": "float16",
+      "size_KB": 2046.0,
+      "latency_ms (desktop CPU)": 1.97,
+      "max |emb diff| vs Keras": 0.0137,
+      "test EER (oracle)": 0.2072,
+      "FAR @ Keras thr": 0.1943,
+      "FRR @ Keras thr": 0.2208,
+      "accuracy @ Keras thr": 0.7933
+    },
+    {
+      "variant": "dynamic_int8",
+      "size_KB": 1180.3,
+      "latency_ms (desktop CPU)": 6.38,
+      "max |emb diff| vs Keras": 0.1579,
+      "test EER (oracle)": 0.2214,
+      "FAR @ Keras thr": 0.1922,
+      "FRR @ Keras thr": 0.2506,
+      "accuracy @ Keras thr": 0.7806
+    }
+  ]
 }

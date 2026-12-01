@@ -1,6 +1,38 @@
 {
-  "acceptThreshold": 0.80,
-  "rejectThreshold": 0.65,
-  "aggregation": "mean",
-  "note": "Example values only. Replace with validation-calibrated thresholds from Signature_Verification_Model.ipynb before demonstration."
+  "version": 1,
+  "model_file": "signature_encoder.tflite",
+  "model_variant": "float16",
+  "input": {
+    "size": 128,
+    "channels": 1,
+    "layout": "NHWC",
+    "dtype": "float32",
+    "normalization": "x / 127.5 - 1"
+  },
+  "embedding_dim": 128,
+  "distance": "1 - dot(u, v) with L2-normalised embeddings (cosine distance)",
+  "n_references": 3,
+  "aggregation": "min",
+  "decision": {
+    "accept_if_distance_leq": 0.21220022439956665,
+    "similarity": "1 - distance",
+    "calibrated_on": "validation writers only"
+  },
+  "consistency_check": {
+    "warn_if_max_avg_distance_gt": 0.5009900331497192,
+    "criterion": "for each reference: mean distance to the other references; outlier = the largest",
+    "score": "mean pairwise distance"
+  },
+  "preprocessing": {
+    "size": 128,
+    "max_side": 1600,
+    "min_side": 48,
+    "crop_margin": 0.08,
+    "min_component_area": 12,
+    "min_ink_ratio": 0.0004
+  },
+  "dataset": {
+    "source": "shreelakshmigp/cedardataset",
+    "kind": "cedar"
+  }
 }

@@ -1,0 +1,2 @@
+validation_threshold_p95,test_clean_false_warning_rate,test_wrong_reference_detection_rate,test_outlier_identification_rate,clean_sets,wrong_reference_sets
+0.5009900331497192,0.07625,0.9,0.97375,800,800

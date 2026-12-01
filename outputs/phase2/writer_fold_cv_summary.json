@@ -1,0 +1,23 @@
+{
+  "protocol": "5-fold threshold evaluation across 19 unseen writers; encoder frozen and trained only on the original 36 train writers",
+  "folds": 5,
+  "writers": 19,
+  "metrics_mean_std": {
+    "eer_oracle_within_fold": {
+      "mean": 0.1767063492063492,
+      "std": 0.04742676811740006
+    },
+    "auc": {
+      "mean": 0.90754425154321,
+      "std": 0.03944572386018822
+    },
+    "far_at_other_fold_threshold": {
+      "mean": 0.18741666666666665,
+      "std": 0.073023374301962
+    },
+    "frr_at_other_fold_threshold": {
+      "mean": 0.18352380952380956,
+      "std": 0.10280634217269724
+    }
+  }
+}

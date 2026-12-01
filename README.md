@@ -1,12 +1,12 @@
 # Offline Handwritten Signature Verification
 
-Academic / applied AI project: a shared writer-independent embedding model trained in Python/PyTorch and a fully offline Flutter Android app that enrolls three genuine signatures, verifies a fourth, and keeps all reference data in memory only.
+Academic / applied AI project for few-shot handwritten signature verification. The notebook trains a writer-independent TensorFlow/Keras Siamese encoder and exports a TFLite model for the Flutter Android app. Flutter owns the screens and enrollment flow; a native Android method channel runs LiteRT inference and OpenCV preprocessing locally.
 
 ## Repository layout
 
 ```
 .
-├── Signature_Verification_Model.ipynb   # all AI code (one notebook)
+├── Signature_Verification_Siamese.ipynb # signature verification notebook
 ├── requirements.txt
 ├── datasets/                            # raw/processed/splits (not committed)
 ├── outputs/                             # figures, checkpoints, evaluation, export
@@ -24,9 +24,9 @@ Use a Python 3.13 environment:
 python -m pip install -r requirements.txt
 ```
 
-The notebook reads the CEDAR dataset from a configurable path. Set `DATASET_PATH` in section 3 to your authorized local copy. No dataset is bundled or downloaded by this repository.
+Use only the Kaggle dataset [`shreelakshmigp/cedardataset`](https://www.kaggle.com/datasets/shreelakshmigp/cedardataset). The notebook downloads and extracts it under `datasets/raw/CEDAR` when the folder is empty. Install the requirements and authenticate with the Kaggle CLI if prompted. You can also set `SIG_DATASET_PATH` to an already-extracted copy. The notebook does not substitute another dataset.
 
-Run the notebook top to bottom in Jupyter. Section 22 offers a `--smoke`-style synthetic path so the pipeline can be checked without CEDAR.
+Run `Signature_Verification_Siamese.ipynb` top to bottom in Jupyter. It evaluates writer-independent splits, validation-calibrated decision thresholds, and the three-reference consistency warning, then writes TensorFlow Lite and preprocessing parity artifacts to `outputs/`.
 
 ### Flutter
 
@@ -46,4 +46,4 @@ The app has no login, account, database, backend, or network dependency. The And
 
 ## Status
 
-The notebook and app code implement the full pipeline. Model accuracy depends on training with a real, licensed CEDAR copy; until then `mobile_app/assets/models/` holds a contract placeholder rather than a trained model.
+The app now loads the selected CEDAR-trained TFLite model, applies its validation threshold and reference consistency threshold, and preprocesses images to the notebook's 128x128 grayscale input contract. The selected model's held-out FAR is about 19.8%, and the test split contains eight independent writers. Treat decisions as experimental support, not proof of identity.

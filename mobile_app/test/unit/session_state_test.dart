@@ -23,4 +23,18 @@ void main() {
     expect(controller.state.referenceCount, 0);
     expect(controller.state.lastResult, isNull);
   });
+
+  test(
+    'reset clears references and photo tips state for a fresh enrollment',
+    () {
+      final controller = SessionController();
+      controller.markPhotoTipsSeen();
+      controller.addReference(
+        SignatureEmbedding(List<double>.filled(128, 0.2)),
+      );
+      controller.reset();
+      expect(controller.state.referenceCount, 0);
+      expect(controller.state.hasSeenPhotoTips, isFalse);
+    },
+  );
 }

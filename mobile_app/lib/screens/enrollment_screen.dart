@@ -1,12 +1,17 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/constants/app_constants.dart';
+import '../services/camera_service.dart';
 import '../services/inference_service.dart';
 import '../services/service_providers.dart';
+import '../services/verification_service.dart';
 import '../state/enrollment_session.dart';
+import '../widgets/session_actions.dart';
+import '../widgets/signature_flow_components.dart';
+import 'photo_resize_screen.dart';
+import 'photo_tips_screen.dart';
+import 'reference_review_screen.dart';
 
 class EnrollmentScreen extends ConsumerStatefulWidget {
   const EnrollmentScreen({super.key});
@@ -18,46 +23,94 @@ class EnrollmentScreen extends ConsumerStatefulWidget {
 class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
   String? _path;
   bool _busy = false;
+  bool _permissionDenied = false;
   String? _message;
+  String? _busyMessage;
   bool _completed = false;
+  ReferenceConsistency? _consistency;
+
+  Future<bool> _showPhotoTips() async {
+    final session = ref.read(sessionControllerProvider);
+    if (session.hasSeenPhotoTips) return true;
+    final accepted = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(builder: (_) => const PhotoTipsScreen()),
+    );
+    if (accepted == true && mounted) {
+      ref.read(sessionControllerProvider.notifier).markPhotoTipsSeen();
+      return true;
+    }
+    return false;
+  }
 
   Future<void> _pick({required bool fromCamera}) async {
+    if (_busy || _completed) return;
+    if (fromCamera && !await _showPhotoTips()) return;
+    if (!mounted) return;
     setState(() {
       _busy = true;
+      _busyMessage = fromCamera ? 'Opening camera…' : 'Opening gallery…';
+      _permissionDenied = false;
       _message = null;
     });
     final service = ref.read(cameraServiceProvider);
-    final result = fromCamera
-        ? await service.capture()
+    final navigator = Navigator.of(context);
+    final outcome = fromCamera
+        ? await service.capture(
+            navigator,
+            step: ref.read(sessionControllerProvider).captureIndex,
+          )
         : await service.importImage();
+    final result = outcome.result;
+    String? selectedPath = result?.path;
+    if (result != null && fromCamera && mounted) {
+      selectedPath = await Navigator.of(context).push<String>(
+        MaterialPageRoute<String>(
+          builder: (_) => PhotoResizeScreen(imagePath: result.path),
+        ),
+      );
+      await service.deleteTemporary(result.path);
+    }
     if (!mounted) {
+      if (selectedPath != null) await service.deleteTemporary(selectedPath);
       return;
     }
     setState(() {
       _busy = false;
-      if (result != null) {
-        _path = result.path;
+      _busyMessage = null;
+      if (selectedPath != null) {
+        _path = selectedPath;
       } else {
-        _message = 'No image was selected.';
+        _permissionDenied = outcome.status == CaptureStatus.permissionDenied;
+        _message = switch (outcome.status) {
+          CaptureStatus.cancelled when result != null =>
+            'Photo adjustment cancelled.',
+          CaptureStatus.cancelled => 'Capture cancelled. No image was added.',
+          CaptureStatus.permissionDenied => outcome.message,
+          CaptureStatus.failed => outcome.message,
+          CaptureStatus.success => 'Photo adjustment cancelled.',
+        };
       }
     });
   }
 
   Future<void> _useSignature() async {
+    if (_busy) return;
     final path = _path;
-    if (path == null) {
-      return;
-    }
+    if (path == null) return;
     setState(() {
       _busy = true;
+      _busyMessage = 'Checking the photo on this phone…';
       _message = null;
     });
 
-    final issue = await ref.read(preprocessingServiceProvider).checkQuality(path);
+    final issue = await ref
+        .read(preprocessingServiceProvider)
+        .checkQuality(path);
     if (issue != null) {
       if (!mounted) return;
       setState(() {
         _busy = false;
+        _busyMessage = null;
         _message = issue;
       });
       return;
@@ -65,25 +118,84 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
 
     try {
       final embedding = await ref.read(embeddingServiceProvider).embed(path);
-      ref.read(sessionControllerProvider.notifier).addReference(embedding);
-      final session = ref.read(sessionControllerProvider);
-      await ref.read(cameraServiceProvider).deleteTemporary(path);
-      if (!mounted) {
+      final verifier = await ref.read(verificationServiceProvider.future);
+      final sessionController = ref.read(sessionControllerProvider.notifier);
+      final current = ref.read(sessionControllerProvider);
+      final duplicate = verifier.isDuplicateReference(
+        embedding,
+        current.references,
+      );
+      if (duplicate) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _busyMessage = null;
+          _message =
+              'This image is almost identical to a saved reference. Retake it.';
+        });
         return;
       }
+
+      sessionController.addReference(embedding);
+      final session = ref.read(sessionControllerProvider);
+      if (session.referenceCount >= 2) {
+        _consistency = verifier.checkReferenceConsistency(session.references);
+      }
+      var completed = session.isComplete;
+      var message =
+          'Reference ${session.referenceCount} of '
+          '${AppConstants.requiredReferences} saved.';
+
+      final consistency = _consistency;
+      if (session.isComplete && consistency != null) {
+        if (!mounted) return;
+        final action = await Navigator.of(context).push<ReferenceReviewAction>(
+          MaterialPageRoute<ReferenceReviewAction>(
+            builder: (_) => ReferenceReviewScreen(consistency: consistency),
+          ),
+        );
+        if (!mounted) return;
+        if (action == ReferenceReviewAction.recaptureOutlier) {
+          final outlier = consistency.outlierIndex;
+          if (outlier == null) return;
+          sessionController.removeReferenceAt(outlier);
+          completed = false;
+          _consistency = verifier.checkReferenceConsistency(
+            ref.read(sessionControllerProvider).references,
+          );
+          message = 'Reference ${outlier + 1} removed. Capture a replacement.';
+        } else if (action == ReferenceReviewAction.continueAnyway) {
+          message = 'Saved with a consistency warning.';
+        } else if (action == ReferenceReviewAction.finish) {
+          message = 'Enrollment complete. You can verify a new signature.';
+        } else {
+          sessionController.removeLastReference();
+          completed = false;
+          _consistency = ref.read(sessionControllerProvider).referenceCount >= 2
+              ? verifier.checkReferenceConsistency(
+                  ref.read(sessionControllerProvider).references,
+                )
+              : null;
+          message = 'Review cancelled. Capture the last reference again.';
+        }
+      } else if (session.isComplete) {
+        message = 'Enrollment complete. You can verify a new signature.';
+      }
+
+      await ref.read(cameraServiceProvider).deleteTemporary(path);
+      if (!mounted) return;
       setState(() {
         _busy = false;
+        _busyMessage = null;
         _path = null;
-        _completed = session.isComplete;
-        _message = session.isComplete
-            ? 'Enrollment complete. You can now verify a signature.'
-            : 'Reference ${session.referenceCount} of '
-                '${AppConstants.requiredReferences} saved.';
+        _completed = completed;
+        _message = message;
       });
     } on EmbeddingException catch (error) {
       if (!mounted) return;
       setState(() {
         _busy = false;
+        _busyMessage = null;
         _message = error.message;
       });
     }
@@ -94,6 +206,7 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
     if (path != null) {
       await ref.read(cameraServiceProvider).deleteTemporary(path);
     }
+    if (!mounted) return;
     setState(() {
       _path = null;
       _message = null;
@@ -103,113 +216,122 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
   @override
   Widget build(BuildContext context) {
     final session = ref.watch(sessionControllerProvider);
+    final consistency = _consistency;
+    final isConsistent = consistency == null || !consistency.hasWarning;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Enrollment')),
+      appBar: AppBar(
+        title: const Text('Add references'),
+        actions: const <Widget>[SessionActions()],
+      ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Text(
-                'Provide three genuine signatures from the same writer '
-                '(${session.referenceCount}/${AppConstants.requiredReferences} captured)',
-                style: Theme.of(context).textTheme.titleMedium,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 24),
+          children: <Widget>[
+            FlowProgress(
+              step: session.captureIndex,
+              total: AppConstants.requiredReferences,
+              label:
+                  'Reference ${session.captureIndex} of ${AppConstants.requiredReferences}',
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Add three genuine signatures from the same person.',
+              style: Theme.of(context).textTheme.bodyLarge,
+            ),
+            const SizedBox(height: 16),
+            ReferenceTiles(count: session.referenceCount),
+            const SizedBox(height: 16),
+            SignaturePreview(
+              imagePath: _path,
+              placeholder: 'Your signature will appear here',
+              height: 240,
+            ),
+            if (_message != null) ...<Widget>[
+              const SizedBox(height: 14),
+              StatusBanner(
+                title: _permissionDenied
+                    ? 'Permission needed'
+                    : 'Check this photo',
+                message: _message!,
+                isGood: false,
+                icon: _permissionDenied
+                    ? Icons.lock_outline
+                    : Icons.photo_camera_back_outlined,
               ),
-              const SizedBox(height: 12),
-              Row(
-                children: List<Widget>.generate(
-                  AppConstants.requiredReferences,
-                  (index) => Expanded(
-                    child: Container(
-                      height: 8,
-                      margin: const EdgeInsets.symmetric(horizontal: 3),
-                      decoration: BoxDecoration(
-                        color: index < session.referenceCount
-                            ? Theme.of(context).colorScheme.primary
-                            : Theme.of(context).colorScheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 20),
-              if (_path != null)
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Image.file(
-                    File(_path!),
-                    height: 220,
-                    fit: BoxFit.contain,
-                  ),
-                )
-              else
-                Container(
-                  height: 220,
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Center(
-                    child: Icon(Icons.draw, size: 64, color: Colors.grey),
-                  ),
-                ),
-              const SizedBox(height: 16),
-              if (_message != null)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: Text(
-                    _message!,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: _message!.contains('complete') ||
-                              _message!.contains('saved')
-                          ? Theme.of(context).colorScheme.primary
-                          : Theme.of(context).colorScheme.error,
-                    ),
-                  ),
-                ),
-              if (_busy)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 20),
-                  child: Center(child: CircularProgressIndicator()),
-                )
-              else ...<Widget>[
-                FilledButton.icon(
-                  onPressed: _completed
-                      ? null
-                      : () => _pick(fromCamera: true),
-                  icon: const Icon(Icons.camera_alt),
-                  label: const Text('Capture Signature'),
-                ),
-                const SizedBox(height: 10),
-                OutlinedButton.icon(
-                  onPressed: _completed ? null : () => _pick(fromCamera: false),
-                  icon: const Icon(Icons.photo_library_outlined),
-                  label: const Text('Import Image'),
-                ),
-                if (_path != null) ...<Widget>[
-                  const SizedBox(height: 10),
-                  FilledButton(
-                    onPressed: _useSignature,
-                    child: const Text('Use This Signature'),
-                  ),
-                  const SizedBox(height: 10),
-                  TextButton(onPressed: _retake, child: const Text('Retake')),
-                ],
-                if (_completed)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 16),
-                    child: FilledButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      child: const Text('Finish'),
-                    ),
-                  ),
-              ],
             ],
-          ),
+            if (_permissionDenied && !_busy)
+              TextButton.icon(
+                onPressed: () => ref.read(cameraServiceProvider).openSettings(),
+                icon: const Icon(Icons.settings_outlined),
+                label: const Text('Open Settings'),
+              ),
+            if (consistency != null && !session.isComplete) ...<Widget>[
+              const SizedBox(height: 14),
+              StatusBanner(
+                title:
+                    'Consistency ${consistency.consistencyScore.toStringAsFixed(2)} ? ${isConsistent ? 'Good' : 'Check'}',
+                message:
+                    'Early check from ${session.referenceCount} references. The final check uses all three.',
+                isGood: isConsistent,
+              ),
+            ],
+            if (_completed) ...<Widget>[
+              const SizedBox(height: 14),
+              StatusBanner(
+                title: 'References ready',
+                message:
+                    'Your three reference embeddings are ready on this phone.',
+                isGood: true,
+              ),
+            ],
+            if (_busy) ...<Widget>[
+              const SizedBox(height: 18),
+              const LinearProgressIndicator(),
+              const SizedBox(height: 8),
+              Text(
+                _busyMessage ?? 'Working on this phone…',
+                textAlign: TextAlign.center,
+              ),
+            ] else if (_completed) ...<Widget>[
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Finish'),
+              ),
+            ] else if (_path != null) ...<Widget>[
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: _useSignature,
+                icon: const Icon(Icons.check),
+                label: const Text('Use this signature'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _retake,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Re-capture'),
+              ),
+              TextButton.icon(
+                onPressed: () => _pick(fromCamera: false),
+                icon: const Icon(Icons.photo_library_outlined),
+                label: const Text('Choose from gallery'),
+              ),
+            ] else ...<Widget>[
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: () => _pick(fromCamera: true),
+                icon: const Icon(Icons.camera_alt_outlined),
+                label: const Text('Capture signature'),
+              ),
+              const SizedBox(height: 9),
+              OutlinedButton.icon(
+                onPressed: () => _pick(fromCamera: false),
+                icon: const Icon(Icons.photo_library_outlined),
+                label: const Text('Choose from gallery'),
+              ),
+            ],
+          ],
         ),
       ),
     );

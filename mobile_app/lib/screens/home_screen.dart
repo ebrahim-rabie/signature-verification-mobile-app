@@ -1,106 +1,166 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/constants/app_constants.dart';
 import '../state/enrollment_session.dart';
+import '../widgets/session_actions.dart';
+import '../widgets/signature_flow_components.dart';
+import 'device_diagnostics_screen.dart';
 import 'enrollment_screen.dart';
 import 'verification_screen.dart';
 
 class HomeScreen extends ConsumerWidget {
   const HomeScreen({super.key});
 
+  void _openDiagnostics(BuildContext context) => Navigator.of(context).push(
+    MaterialPageRoute<void>(builder: (_) => const DeviceDiagnosticsScreen()),
+  );
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final session = ref.watch(sessionControllerProvider);
+    final colors = Theme.of(context).colorScheme;
 
     return Scaffold(
-      appBar: AppBar(title: const Text(AppConstants.appTitle)),
+      appBar: AppBar(
+        title: const Text('Signature check'),
+        actions: <Widget>[
+          if (!kReleaseMode)
+            IconButton(
+              tooltip: 'Device diagnostics',
+              icon: const Icon(Icons.developer_mode),
+              onPressed: () => _openDiagnostics(context),
+            ),
+          const SessionActions(),
+        ],
+      ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              const Icon(Icons.draw_outlined, size: 72),
-              const SizedBox(height: 16),
-              Text(
-                'Offline handwritten signature verification',
-                style: Theme.of(context).textTheme.headlineSmall,
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Enroll three genuine signatures, then verify a fourth. '
-                'Everything runs on this device. No account, no internet, '
-                'and no saved signature data.',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 24),
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      const Text(
-                        'Current session',
-                        style: TextStyle(fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        session.isComplete
-                            ? 'Enrollment complete (3/3 references ready)'
-                            : 'Not enrolled (${session.referenceCount}/3 references)',
-                      ),
-                      const SizedBox(height: 4),
-                      const Text(
-                        'References are held in memory only and are lost '
-                        'when the app restarts.',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    ],
-                  ),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+          children: <Widget>[
+            Text(
+              'Enroll three references',
+              style: Theme.of(context).textTheme.headlineSmall,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Enroll three references, then compare a new signature.',
+              style: Theme.of(
+                context,
+              ).textTheme.bodyLarge?.copyWith(color: colors.onSurfaceVariant),
+            ),
+            const SizedBox(height: 20),
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: colors.primaryContainer.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: colors.primary.withValues(alpha: 0.22),
                 ),
               ),
-              const SizedBox(height: 24),
-              FilledButton(
-                onPressed: () => Navigator.of(context).push(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(Icons.shield_outlined, color: colors.primary),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Text(
+                      'Everything stays on this phone. No internet. References '
+                      'are kept in memory and clear when the app closes.',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 18),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            session.isComplete
+                                ? 'References ready'
+                                : 'Your references',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                        ),
+                        Text(
+                          '${session.referenceCount}/${AppConstants.requiredReferences}',
+                          style: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(color: colors.onSurfaceVariant),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    ReferenceTiles(count: session.referenceCount),
+                    const SizedBox(height: 14),
+                    Text(
+                      session.isComplete
+                          ? 'Three reference embeddings are ready on this phone.'
+                          : 'Not enrolled (${session.referenceCount}/3 references). Add three genuine signatures from one person.',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            FilledButton.icon(
+              onPressed: () {
+                if (session.isComplete) {
+                  ref.read(sessionControllerProvider.notifier).reset();
+                }
+                Navigator.of(context).push(
                   MaterialPageRoute<void>(
                     builder: (_) => const EnrollmentScreen(),
                   ),
-                ),
-                child: Text(
-                  session.isComplete ? 'Re-enroll' : 'Start Enrollment',
-                ),
+                );
+              },
+              icon: const Icon(Icons.draw_outlined),
+              label: Text(
+                session.isComplete ? 'Re-enroll' : 'Start enrollment',
               ),
-              const SizedBox(height: 12),
-              FilledButton.tonal(
-                onPressed: session.isComplete
-                    ? () => Navigator.of(context).push(
-                        MaterialPageRoute<void>(
-                          builder: (_) => const VerificationScreen(),
-                        ),
-                      )
-                    : null,
-                child: const Text('Verify Signature'),
-              ),
-              const SizedBox(height: 12),
-              OutlinedButton(
-                onPressed: session.referenceCount == 0 &&
-                        session.lastResult == null
-                    ? null
-                    : () {
-                        ref.read(sessionControllerProvider.notifier).reset();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Session cleared. Enroll again to verify.'),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: session.isComplete
+                  ? () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const VerificationScreen(),
+                      ),
+                    )
+                  : null,
+              icon: const Icon(Icons.fact_check_outlined),
+              label: const Text('Verify signature'),
+            ),
+            const SizedBox(height: 6),
+            TextButton.icon(
+              onPressed:
+                  session.referenceCount == 0 && session.lastResult == null
+                  ? null
+                  : () {
+                      ref.read(sessionControllerProvider.notifier).reset();
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Session cleared. Start a new enrollment.',
                           ),
-                        );
-                      },
-                child: const Text('Reset Session'),
-              ),
-            ],
-          ),
+                        ),
+                      );
+                    },
+              icon: const Icon(Icons.restart_alt),
+              label: const Text('Start over'),
+            ),
+          ],
         ),
       ),
     );

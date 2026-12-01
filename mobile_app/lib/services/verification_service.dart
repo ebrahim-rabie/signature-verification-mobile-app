@@ -7,41 +7,46 @@ import '../core/constants/app_constants.dart';
 import '../models/signature_embedding.dart';
 import '../models/verification_result.dart';
 
-enum AggregationStrategy { max, mean, meanTemplate, consistencyAware }
+enum AggregationStrategy { min, mean, median }
 
 class VerificationConfig {
-  final double acceptThreshold;
-  final double rejectThreshold;
+  final double distanceThreshold;
+  final double consistencyThreshold;
   final AggregationStrategy aggregation;
 
   const VerificationConfig({
-    required this.acceptThreshold,
-    required this.rejectThreshold,
+    required this.distanceThreshold,
+    required this.consistencyThreshold,
     required this.aggregation,
   });
 
   factory VerificationConfig.defaults() => const VerificationConfig(
-        acceptThreshold: AppConstants.defaultAcceptThreshold,
-        rejectThreshold: AppConstants.defaultRejectThreshold,
-        aggregation: AggregationStrategy.mean,
-      );
+    distanceThreshold: AppConstants.defaultDistanceThreshold,
+    consistencyThreshold: AppConstants.defaultConsistencyThreshold,
+    aggregation: AggregationStrategy.min,
+  );
 }
 
-final verificationConfigProvider = FutureProvider<VerificationConfig>((ref) async {
+final verificationConfigProvider = FutureProvider<VerificationConfig>((
+  ref,
+) async {
   try {
     final text = await rootBundle.loadString(AppConstants.configAsset);
     final data = jsonDecode(text) as Map<String, dynamic>;
+    final decision = data['decision'] as Map<String, dynamic>? ?? const {};
+    final consistency =
+        data['consistency_check'] as Map<String, dynamic>? ?? const {};
     final aggregationName = data['aggregation'] as String? ?? '';
     return VerificationConfig(
-      acceptThreshold:
-          (data['acceptThreshold'] as num?)?.toDouble() ??
-              AppConstants.defaultAcceptThreshold,
-      rejectThreshold:
-          (data['rejectThreshold'] as num?)?.toDouble() ??
-              AppConstants.defaultRejectThreshold,
+      distanceThreshold:
+          (decision['accept_if_distance_leq'] as num?)?.toDouble() ??
+          AppConstants.defaultDistanceThreshold,
+      consistencyThreshold:
+          (consistency['warn_if_max_avg_distance_gt'] as num?)?.toDouble() ??
+          AppConstants.defaultConsistencyThreshold,
       aggregation: AggregationStrategy.values.firstWhere(
         (value) => value.name == aggregationName,
-        orElse: () => AggregationStrategy.mean,
+        orElse: () => AggregationStrategy.min,
       ),
     );
   } on Exception {
@@ -61,26 +66,43 @@ class VerificationService {
     return references.map((reference) => query.dot(reference)).toList();
   }
 
-  double aggregate(
+  bool isDuplicateReference(
+    SignatureEmbedding candidate,
+    List<SignatureEmbedding> references, {
+    double similarityThreshold = 0.9995,
+  }) => references.any(
+    (reference) => candidate.dot(reference) >= similarityThreshold,
+  );
+
+  List<double> distances(
     SignatureEmbedding query,
     List<SignatureEmbedding> references,
   ) {
-    final scores = similarities(query, references);
-    if (scores.isEmpty) {
-      return 0.0;
+    return similarities(
+      query,
+      references,
+    ).map((similarity) => 1.0 - similarity).toList();
+  }
+
+  double aggregateDistance(
+    SignatureEmbedding query,
+    List<SignatureEmbedding> references,
+  ) {
+    final values = distances(query, references);
+    if (values.isEmpty) {
+      throw ArgumentError('At least one reference embedding is required.');
     }
     switch (config.aggregation) {
-      case AggregationStrategy.max:
-        return scores.reduce((a, b) => a > b ? a : b);
+      case AggregationStrategy.min:
+        return values.reduce((a, b) => a < b ? a : b);
       case AggregationStrategy.mean:
-        return scores.reduce((a, b) => a + b) / scores.length;
-      case AggregationStrategy.meanTemplate:
-        final template = _meanTemplate(references);
-        return template == null ? 0.0 : query.dot(template);
-      case AggregationStrategy.consistencyAware:
-        final mean = scores.reduce((a, b) => a + b) / scores.length;
-        final consistency = _referenceConsistency(references);
-        return mean * (0.5 + 0.5 * consistency);
+        return values.reduce((a, b) => a + b) / values.length;
+      case AggregationStrategy.median:
+        final sorted = List<double>.of(values)..sort();
+        final middle = sorted.length ~/ 2;
+        return sorted.length.isOdd
+            ? sorted[middle]
+            : (sorted[middle - 1] + sorted[middle]) / 2.0;
     }
   }
 
@@ -88,46 +110,81 @@ class VerificationService {
     SignatureEmbedding query,
     List<SignatureEmbedding> references,
   ) {
-    final score = aggregate(query, references);
-    final decision = score >= config.acceptThreshold
-        ? VerificationDecision.genuine
-        : score < config.rejectThreshold
-            ? VerificationDecision.rejected
-            : VerificationDecision.review;
+    if (references.length != AppConstants.requiredReferences) {
+      throw ArgumentError(
+        'Exactly ${AppConstants.requiredReferences} reference embeddings are required.',
+      );
+    }
+    final distance = aggregateDistance(query, references);
     return VerificationResult(
-      decision: decision,
-      score: score,
+      decision: distance <= config.distanceThreshold
+          ? VerificationDecision.genuine
+          : VerificationDecision.rejected,
+      distance: distance,
+      distanceThreshold: config.distanceThreshold,
+      similarity: 1.0 - distance,
       similarities: similarities(query, references),
     );
   }
 
-  SignatureEmbedding? _meanTemplate(List<SignatureEmbedding> references) {
-    if (references.isEmpty) {
-      return null;
+  ReferenceConsistency checkReferenceConsistency(
+    List<SignatureEmbedding> references,
+  ) {
+    if (references.length < 2 ||
+        references.length > AppConstants.requiredReferences) {
+      throw ArgumentError('Two or three reference embeddings are required.');
     }
-    final length = references.first.dimension;
-    final sum = List<double>.filled(length, 0.0);
-    for (final reference in references) {
-      for (var i = 0; i < length && i < reference.dimension; i++) {
-        sum[i] += reference.values[i];
-      }
-    }
-    return SignatureEmbedding.normalized(sum);
-  }
-
-  double _referenceConsistency(List<SignatureEmbedding> references) {
-    if (references.length < 2) {
-      return 1.0;
-    }
-    var total = 0.0;
-    var pairs = 0;
+    final pairwiseDistances = <double>[];
+    final averageDistances = List<double>.filled(references.length, 0.0);
     for (var i = 0; i < references.length; i++) {
       for (var j = i + 1; j < references.length; j++) {
-        total += references[i].dot(references[j]);
-        pairs++;
+        final distance = 1.0 - references[i].dot(references[j]);
+        pairwiseDistances.add(distance);
+        final contribution = distance / (references.length - 1);
+        averageDistances[i] += contribution;
+        averageDistances[j] += contribution;
       }
     }
-    final average = pairs == 0 ? 0.0 : total / pairs;
-    return average.clamp(0.0, 1.0);
+    final consistencyScore =
+        pairwiseDistances.reduce((a, b) => a + b) / pairwiseDistances.length;
+    var outlier = 0;
+    for (var index = 1; index < averageDistances.length; index++) {
+      if (averageDistances[index] > averageDistances[outlier]) {
+        outlier = index;
+      }
+    }
+    final maximumAverageDistance = averageDistances[outlier];
+    return ReferenceConsistency(
+      pairwiseDistances: pairwiseDistances,
+      averageDistances: averageDistances,
+      consistencyScore: consistencyScore,
+      maximumAverageDistance: maximumAverageDistance,
+      outlierIndex:
+          references.length == AppConstants.requiredReferences &&
+              maximumAverageDistance > config.consistencyThreshold
+          ? outlier
+          : null,
+      threshold: config.consistencyThreshold,
+    );
   }
+}
+
+class ReferenceConsistency {
+  final List<double> pairwiseDistances;
+  final List<double> averageDistances;
+  final double consistencyScore;
+  final double maximumAverageDistance;
+  final int? outlierIndex;
+  final double threshold;
+
+  const ReferenceConsistency({
+    required this.pairwiseDistances,
+    required this.averageDistances,
+    required this.consistencyScore,
+    required this.maximumAverageDistance,
+    required this.outlierIndex,
+    required this.threshold,
+  });
+
+  bool get hasWarning => outlierIndex != null;
 }

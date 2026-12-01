@@ -1,28 +1,31 @@
-enum VerificationDecision { genuine, rejected, review }
+enum VerificationDecision { genuine, rejected }
 
 class VerificationResult {
   final VerificationDecision decision;
-  final double score;
+  final double distance;
+  final double distanceThreshold;
+  final double similarity;
   final List<double> similarities;
 
   const VerificationResult({
     required this.decision,
-    required this.score,
+    required this.distance,
+    required this.distanceThreshold,
+    required this.similarity,
     required this.similarities,
   });
 
+  double get score => similarity;
+
   String get decisionLabel => switch (decision) {
-        VerificationDecision.genuine => 'Genuine',
-        VerificationDecision.rejected => 'Rejected',
-        VerificationDecision.review => 'Review',
+        VerificationDecision.genuine => 'Model match',
+        VerificationDecision.rejected => 'Model non-match',
       };
 
   String get explanation => switch (decision) {
         VerificationDecision.genuine =>
-          'The signature is sufficiently similar to the enrolled references.',
+          'The measured distance is within the model threshold. This is not proof of identity.',
         VerificationDecision.rejected =>
-          'The signature is not similar enough to the enrolled references.',
-        VerificationDecision.review =>
-          'The similarity is inconclusive. Consider capturing another sample.',
+          'The measured distance is outside the model threshold. This is not proof of forgery.',
       };
 }

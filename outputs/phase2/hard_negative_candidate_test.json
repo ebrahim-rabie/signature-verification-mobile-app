@@ -1,0 +1,11 @@
+{
+  "metrics_at_validation_threshold": {
+    "far": 0.213125,
+    "frr": 0.22,
+    "accuracy": 0.7836666666666666,
+    "balanced_accuracy": 0.7834375,
+    "auc": 0.8807162202380954,
+    "test_eer_oracle_only": 0.21760416666666668
+  },
+  "test_better_than_baseline": false
+}

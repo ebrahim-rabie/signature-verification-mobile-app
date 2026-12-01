@@ -4,14 +4,14 @@ import 'package:signature_verification/models/verification_result.dart';
 import 'package:signature_verification/services/verification_service.dart';
 
 VerificationService _service({
-  double accept = 0.8,
-  double reject = 0.6,
-  AggregationStrategy aggregation = AggregationStrategy.mean,
+  double threshold = 0.21,
+  double consistencyThreshold = 0.50,
+  AggregationStrategy aggregation = AggregationStrategy.min,
 }) {
   return VerificationService(
     VerificationConfig(
-      acceptThreshold: accept,
-      rejectThreshold: reject,
+      distanceThreshold: threshold,
+      consistencyThreshold: consistencyThreshold,
       aggregation: aggregation,
     ),
   );
@@ -22,50 +22,92 @@ List<double> _axis(int index) =>
 
 void main() {
   test('normalized embeddings keep unit length', () {
-    final embedding = SignatureEmbedding.normalized(List<double>.filled(128, 2));
+    final embedding = SignatureEmbedding.normalized(
+      List<double>.filled(128, 2),
+    );
     expect(embedding.dot(embedding), closeTo(1.0, 1e-5));
   });
 
-  test('identical references yield a genuine decision', () {
+  test('identical references yield a genuine decision at zero distance', () {
     final service = _service();
     final reference = SignatureEmbedding(_axis(0));
     final result = service.verify(reference, [reference, reference, reference]);
     expect(result.decision, VerificationDecision.genuine);
-    expect(result.score, closeTo(1.0, 1e-6));
+    expect(result.distance, closeTo(0.0, 1e-6));
+    expect(result.similarity, closeTo(1.0, 1e-6));
   });
 
-  test('orthogonal samples yield a rejected decision', () {
-    final service = _service();
-    final reference = SignatureEmbedding(_axis(0));
-    final query = SignatureEmbedding(_axis(1));
-    expect(service.verify(query, [reference, reference, reference]).decision,
-        VerificationDecision.rejected);
-  });
+  test(
+    'orthogonal query is rejected above the calibrated distance threshold',
+    () {
+      final service = _service();
+      final reference = SignatureEmbedding(_axis(0));
+      final query = SignatureEmbedding(_axis(1));
+      final result = service.verify(query, [reference, reference, reference]);
+      expect(result.decision, VerificationDecision.rejected);
+      expect(result.distance, closeTo(1.0, 1e-6));
+    },
+  );
 
-  test('intermediate similarity yields a review decision', () {
-    final service = _service();
+  test('a distance equal to the threshold is accepted', () {
     final reference = SignatureEmbedding(_axis(0));
-    final query = SignatureEmbedding.normalized([
-      1.0,
-      1.0,
-      ...List<double>.filled(126, 0.0),
+    final query = SignatureEmbedding(<double>[
+      0.8,
+      0.6,
+      ...List<double>.filled(126, 0),
     ]);
+    final boundary = _service().aggregateDistance(query, [
+      reference,
+      reference,
+      reference,
+    ]);
+    final service = _service(threshold: boundary);
     final result = service.verify(query, [reference, reference, reference]);
-    expect(result.decision, VerificationDecision.review);
+    expect(result.distance, boundary);
+    expect(result.decision, VerificationDecision.genuine);
   });
 
-  test('aggregation strategies use the same reference set', () {
+  test('minimum distance aggregation matches the exported config', () {
     final references = [
       SignatureEmbedding(_axis(0)),
       SignatureEmbedding(_axis(1)),
       SignatureEmbedding(_axis(2)),
     ];
     final query = SignatureEmbedding(_axis(0));
-    final max = _service(aggregation: AggregationStrategy.max)
-        .aggregate(query, references);
-    final mean = _service(aggregation: AggregationStrategy.mean)
-        .aggregate(query, references);
-    expect(max, closeTo(1.0, 1e-6));
-    expect(mean, closeTo(1.0 / 3.0, 1e-6));
+    expect(_service().aggregateDistance(query, references), closeTo(0.0, 1e-6));
+  });
+
+  test('consistency check identifies the reference unlike the other two', () {
+    final service = _service(consistencyThreshold: 0.8);
+    final references = [
+      SignatureEmbedding(_axis(0)),
+      SignatureEmbedding(_axis(0)),
+      SignatureEmbedding(_axis(1)),
+    ];
+    final result = service.checkReferenceConsistency(references);
+    expect(result.hasWarning, isTrue);
+    expect(result.outlierIndex, 2);
+    expect(result.consistencyScore, closeTo(2.0 / 3.0, 1e-6));
+  });
+
+  test('consistency score works with two references', () {
+    final result = _service().checkReferenceConsistency([
+      SignatureEmbedding(_axis(0)),
+      SignatureEmbedding(_axis(1)),
+    ]);
+    expect(result.consistencyScore, closeTo(1.0, 1e-6));
+    expect(result.averageDistances, everyElement(closeTo(1.0, 1e-6)));
+    expect(result.hasWarning, isFalse);
+  });
+
+  test('near-identical embedding is detected as a duplicate reference', () {
+    final reference = SignatureEmbedding(_axis(0));
+    expect(_service().isDuplicateReference(reference, [reference]), isTrue);
+    expect(
+      _service().isDuplicateReference(SignatureEmbedding(_axis(1)), [
+        reference,
+      ]),
+      isFalse,
+    );
   });
 }
