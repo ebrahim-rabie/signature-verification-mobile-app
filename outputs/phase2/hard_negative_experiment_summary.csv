@@ -1,3 +1,0 @@
-experiment,val_eer,val_threshold,test_evaluated,test_better_than_baseline,test_far,test_frr,test_accuracy,test_auc,test_eer_oracle_only
-continuation_hard_negative_0.50,0.16108766233766236,0.21995127201080322,False,,,,,,
-continuation_hard_negative_0.75,0.16003787878787878,0.21093350648880005,True,False,0.213125,0.22,0.7836666666666666,0.8807162202380954,0.21760416666666668

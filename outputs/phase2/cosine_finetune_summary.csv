@@ -1,2 +1,0 @@
-experiment,val_eer,val_threshold,test_evaluated
-cosine_decay_lr_1e-4_to_1e-6,0.16169372294372292,0.2192111611366272,False

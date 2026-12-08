@@ -38,3 +38,25 @@ Thumbs.db
 
 # Local Codex metadata
 .brud/
+
+# Local secrets and service credentials
+.env
+.env.*
+**/google-services.json
+**/key.properties
+*.jks
+*.keystore
+
+# Generated test and Android caches
+.pytest_cache/
+.flutter-plugins
+.kotlin/
+
+# Temporary, backup, and OS files
+desktop.ini
+*.tmp
+*.bak
+*.orig
+*.rej
+*~
+*.swp
