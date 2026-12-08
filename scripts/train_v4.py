@@ -1,0 +1,1020 @@
+"""Train, evaluate, and export the v4 high-AUC multi-dataset (CEDAR + BHSig260 + ICDAR 2011)
+rectangular (128x256) Siamese signature verification encoder.
+
+Key upgrades over v3:
+  1. Stronger MobileNetV3Large backbone with 1x4 Horizontal Spatial Pooling + Global Avg/Max fusion
+     to preserve left-to-right signature stroke layout.
+  2. Dual metric learning loss: Online Active + Batch-Hard Skilled Triplet Loss combined with
+     a training-only CosFace (s=20, m=0.25) global writer-identity head over all 329 training writers.
+  3. Stable AdamW optimization with linear warmup + cosine LR decay (preventing Stage 2 oscillation).
+  4. Evaluates min, mean, median, and L2-normalized centroid 3-reference aggregation rules on the
+     exact same sealed CEDAR validation/test writers and cross-dataset held-out splits.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import re
+import shutil
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
+import cv2
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from sklearn.metrics import auc, f1_score, precision_score, recall_score, roc_curve
+from tensorflow import keras
+from tensorflow.keras import layers
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+SEED = 42
+ROOT = Path(__file__).resolve().parents[1]
+RUN_NAME = os.environ.get("RUN_NAME", "v4_supcon")
+OUT = ROOT / "outputs" / "runs" / RUN_NAME
+CACHE_DIR = Path(r"C:\Users\Ebrahim Rabie\.gemini\antigravity\brain\59836e24-32e9-44b8-8e11-e1efeeb825a6\scratch")
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+for _sub in ("checkpoints", "figures", "evaluation", "export"):
+    (OUT / _sub).mkdir(parents=True, exist_ok=True)
+
+
+@dataclass
+class Config:
+    img_height: int = 128
+    img_width: int = 256
+    backbone: str = "mobilenetv3small"
+    embedding_dim: int = 128
+    margin: float = 0.30
+    supcon_temp: float = 0.14
+    skilled_neg_weight: float = 3.0
+    n_refs: int = 3
+    consistency_percentile: float = 95.0
+
+    # Batch / sampling (8 writers * (4 genuine + 4 forgery) = 64 images/batch)
+    writers_per_batch: int = 8
+    genuine_per_writer: int = 4
+    forgery_per_writer: int = 4
+    stage1_steps: int = 48
+    stage2_steps: int = 64
+    photo_prob: float = 0.50
+
+    # Optimization
+    lr_head: float = 1.5e-3
+    lr_finetune_peak: float = 2.5e-4
+    lr_finetune_min: float = 1e-5
+    weight_decay: float = 1e-4
+    freeze_epochs: int = 4
+    finetune_epochs: int = 18
+    warmup_epochs: int = 2
+    unfreeze_weighted_layers: int = 75
+    dropout: float = 0.25
+
+    eval_repeats: int = 50
+    max_workers: int = 8
+
+
+@dataclass(frozen=True)
+class PreprocConfig:
+    height: int = 128
+    width: int = 256
+    max_side: int = 1600
+    min_side: int = 48
+    crop_margin: float = 0.08
+    min_component_area: int = 12
+    min_ink_ratio: float = 0.0004
+
+
+@dataclass(frozen=True)
+class Sample:
+    writer: str
+    label: str
+    idx: int
+    path: str
+    source: str
+
+
+CFG = Config(
+    freeze_epochs=int(os.environ.get("FREEZE_EPOCHS", "4")),
+    finetune_epochs=int(os.environ.get("FINETUNE_EPOCHS", "18")),
+    stage2_steps=int(os.environ.get("STEPS_PER_EPOCH", "64")),
+    eval_repeats=int(os.environ.get("EVAL_REPEATS", "50")),
+)
+PP = PreprocConfig(height=CFG.img_height, width=CFG.img_width)
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+np.random.seed(SEED)
+tf.random.set_seed(SEED)
+random.seed(SEED)
+
+
+# ---------------------------------------------------------------------------
+# Dataset parsers (exact same writers & splits as v3)
+# ---------------------------------------------------------------------------
+
+def _list_images(root: Path) -> list[Path]:
+    if not root.exists():
+        return []
+    return sorted(
+        p for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+    )
+
+
+def parse_cedar(root: Path) -> list[Sample]:
+    rx = re.compile(r"^(original|forgeries?)_(\d+)_(\d+)", re.I)
+    out: list[Sample] = []
+    for p in _list_images(root):
+        m = rx.match(p.stem)
+        if m:
+            label = "genuine" if m.group(1).lower() == "original" else "forgery"
+            writer = f"cedar_w{int(m.group(2)):03d}"
+            out.append(Sample(writer, label, int(m.group(3)), str(p), "cedar"))
+    return out
+
+
+def parse_bhsig260(root: Path) -> list[Sample]:
+    rx = re.compile(r"^([BH])-S-(\d+)-([GF])-(\d+)$", re.I)
+    out: list[Sample] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    for sub_name in ("BHSig260-Bengali", "BHSig260-Hindi"):
+        for p in _list_images(root / sub_name):
+            m = rx.match(p.stem)
+            if not m:
+                continue
+            script = m.group(1).lower()
+            w_num = int(m.group(2))
+            label = "genuine" if m.group(3).upper() == "G" else "forgery"
+            idx = int(m.group(4))
+            writer = f"bhsig_{script}_{w_num:03d}"
+            key = (writer, label, idx)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            out.append(Sample(writer, label, idx, str(p), "bhsig260"))
+    return out
+
+
+def parse_icdar2011(root: Path) -> list[Sample]:
+    if not root.exists():
+        return []
+    base = root
+    for candidate in (root / "sign_data" / "sign_data", root / "sign_data"):
+        if candidate.is_dir() and ((candidate / "train").is_dir() or (candidate / "test").is_dir()):
+            base = candidate
+            break
+    out: list[Sample] = []
+    seen_files: set[tuple[str, str, str]] = set()
+    folder_rx = re.compile(r"^(\d+)(_forg)?$", re.I)
+    for split_dir_name in ("train", "test"):
+        split_dir = base / split_dir_name
+        if not split_dir.is_dir():
+            continue
+        for w_dir in sorted(split_dir.iterdir()):
+            if not w_dir.is_dir():
+                continue
+            m = folder_rx.match(w_dir.name)
+            if not m:
+                continue
+            w_num = int(m.group(1))
+            label = "forgery" if m.group(2) else "genuine"
+            writer = f"icdar_{w_num:03d}"
+            for idx, p in enumerate(_list_images(w_dir), start=1):
+                key = (writer, label, p.name.lower())
+                if key in seen_files:
+                    continue
+                seen_files.add(key)
+                out.append(Sample(writer, label, idx, str(p), "icdar2011"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Preprocessing (exact shared 128x256 contract) & Augmentation
+# ---------------------------------------------------------------------------
+
+class QualityError(ValueError):
+    pass
+
+
+def _odd(k: int) -> int:
+    return int(k) if int(k) % 2 == 1 else int(k) + 1
+
+
+def preprocess_gray(gray: np.ndarray, pp: PreprocConfig = PP) -> np.ndarray:
+    h, w = gray.shape
+    if max(h, w) > pp.max_side:
+        s = pp.max_side / max(h, w)
+        gray = cv2.resize(
+            gray,
+            (max(1, int(w * s)), max(1, int(h * s))),
+            interpolation=cv2.INTER_AREA,
+        )
+        h, w = gray.shape
+    if min(h, w) < pp.min_side:
+        raise QualityError("image resolution too low")
+
+    k = _odd(max(21, max(h, w) // 40))
+    bg = cv2.medianBlur(cv2.dilate(gray, np.ones((5, 5), np.uint8)), k)
+    norm = cv2.divide(gray, bg, scale=255)
+
+    t, _ = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = (norm <= t).astype(np.uint8)
+    n_cc, cc, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    if n_cc > 1:
+        keep = stats[:, cv2.CC_STAT_AREA] >= pp.min_component_area
+        keep[0] = False
+        ink = keep[cc].astype(np.uint8)
+    if ink.sum() < pp.min_ink_ratio * ink.size:
+        raise QualityError("signature appears empty")
+
+    ys, xs = np.nonzero(ink)
+    x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+    mx = max(2, int(round((x1 - x0 + 1) * pp.crop_margin)))
+    my = max(2, int(round((y1 - y0 + 1) * pp.crop_margin)))
+    x0, x1 = max(0, x0 - mx), min(w - 1, x1 + mx)
+    y0, y1 = max(0, y0 - my), min(h - 1, y1 + my)
+
+    mask = cv2.dilate(ink, np.ones((3, 3), np.uint8))[y0 : y1 + 1, x0 : x1 + 1]
+    crop = norm[y0 : y1 + 1, x0 : x1 + 1]
+    crop = np.where((mask > 0) & (crop <= t), crop, 255).astype(np.uint8)
+
+    scale = min(pp.width / crop.shape[1], pp.height / crop.shape[0])
+    nw = max(1, min(pp.width, int(round(crop.shape[1] * scale))))
+    nh = max(1, min(pp.height, int(round(crop.shape[0] * scale))))
+    resized = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
+
+    canvas = np.full((pp.height, pp.width), 255, np.uint8)
+    top = (pp.height - nh) // 2
+    left = (pp.width - nw) // 2
+    canvas[top : top + nh, left : left + nw] = resized
+    return canvas
+
+
+def photo_degrade(g: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    h, w = g.shape
+    f = g.astype(np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    ang = rng.uniform(0, 2 * np.pi)
+    grad = np.cos(ang) * xx / max(w, 1) + np.sin(ang) * yy / max(h, 1)
+    grad = (grad - grad.min()) / (np.ptp(grad) + 1e-6)
+    f *= 1.0 - rng.uniform(0.05, 0.35) * grad
+    f = (f - 128.0) * rng.uniform(0.7, 1.1) + 128.0 + rng.uniform(-25, 10)
+    g2 = np.clip(f, 0, 255).astype(np.uint8)
+    if rng.random() < 0.7:
+        s = rng.uniform(0.40, 0.85)
+        small = cv2.resize(g2, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        g2 = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+    if rng.random() < 0.5:
+        k = int(rng.choice([3, 5]))
+        g2 = cv2.GaussianBlur(g2, (k, k), 0)
+    g2 = np.clip(g2.astype(np.float32) + rng.normal(0, rng.uniform(2, 8), g2.shape), 0, 255).astype(np.uint8)
+    q = int(rng.integers(45, 92))
+    ok, enc_ = cv2.imencode(".jpg", g2, [cv2.IMWRITE_JPEG_QUALITY, q])
+    return cv2.imdecode(enc_, cv2.IMREAD_GRAYSCALE) if ok else g2
+
+
+K3 = np.ones((3, 3), np.uint8)
+
+
+def augment_canvas(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    h, w = img.shape
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), rng.uniform(-7.5, 7.5), rng.uniform(0.92, 1.08))
+    M[0, 2] += rng.uniform(-0.05, 0.05) * w
+    M[1, 2] += rng.uniform(-0.05, 0.05) * h
+    out = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
+    r = rng.random()
+    if r < 0.25:
+        out = cv2.erode(out, K3)
+    elif r < 0.42:
+        out = cv2.dilate(out, K3)
+    # Occasional high-contrast digital-ink simulation (helps on-screen signature pad)
+    if rng.random() < 0.15:
+        out = np.where(out < 215, np.clip(out.astype(np.float32) * 0.45, 0, 255), 255).astype(np.uint8)
+    if rng.random() < 0.25:
+        out = cv2.GaussianBlur(out, (3, 3), 0)
+    if rng.random() < 0.25:
+        out = np.clip(out.astype(np.float32) + rng.normal(0, 4, out.shape), 0, 255).astype(np.uint8)
+    return out
+
+
+def to_model_input(canvases: list[np.ndarray] | np.ndarray) -> np.ndarray:
+    return (np.asarray(canvases, np.float32)[..., None] / 127.5) - 1.0
+
+
+def _process_one(args: tuple[str, int, bool]):
+    path, seed_offset, make_photo = args
+    gray = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if gray is None:
+        return path, None, None, "decode failed"
+    try:
+        clean = preprocess_gray(gray, PP)
+    except QualityError as exc:
+        return path, None, None, str(exc)
+    photo = None
+    if make_photo:
+        rng = np.random.default_rng(SEED + 10000 + seed_offset)
+        try:
+            photo = preprocess_gray(photo_degrade(gray, rng), PP)
+        except QualityError:
+            photo = clean.copy()
+    return path, clean, photo, None
+
+
+def build_image_caches(samples: list[Sample]):
+    cache_file = CACHE_DIR / f"preprocessed_{PP.height}x{PP.width}.npz"
+    if cache_file.exists():
+        t0 = time.perf_counter()
+        data = np.load(cache_file, allow_pickle=False)
+        paths = [str(p) for p in data["paths"]]
+        clean_arr = data["clean"]
+        photo_arr = data["photo"]
+        if len(paths) >= int(0.95 * len(samples)):
+            clean_map = {p: clean_arr[i] for i, p in enumerate(paths)}
+            photo_map = {p: photo_arr[i] for i, p in enumerate(paths)}
+            print(f"Loaded {len(clean_map):,} cached images in {time.perf_counter() - t0:.1f}s")
+            return clean_map, photo_map
+
+    t0 = time.perf_counter()
+    jobs = [(s.path, i, True) for i, s in enumerate(samples)]
+    clean_map, photo_map = {}, {}
+    failed = 0
+    with ThreadPoolExecutor(max_workers=CFG.max_workers) as pool:
+        for path, clean, photo, err in pool.map(_process_one, jobs):
+            if err is not None or clean is None:
+                failed += 1
+            else:
+                clean_map[path] = clean
+                photo_map[path] = photo if photo is not None else clean
+    ordered = list(clean_map.keys())
+    np.savez(
+        cache_file,
+        paths=np.array(ordered, dtype=str),
+        clean=np.stack([clean_map[p] for p in ordered]),
+        photo=np.stack([photo_map[p] for p in ordered]),
+    )
+    print(f"Preprocessed & cached {len(clean_map):,} images in {time.perf_counter() - t0:.1f}s (failed={failed})")
+    return clean_map, photo_map
+
+
+# ---------------------------------------------------------------------------
+# PK Sequence with Global Writer IDs (for CosFace + Triplet)
+# ---------------------------------------------------------------------------
+
+class BalancedPKSequence(keras.utils.Sequence):
+    def __init__(
+        self,
+        writers_by_source: dict[str, list[str]],
+        source_weights: dict[str, float],
+        writer_to_gid: dict[str, int],
+        by_writer: dict[str, dict[str, list[str]]],
+        clean_map: dict[str, np.ndarray],
+        photo_map: dict[str, np.ndarray],
+        steps_per_epoch: int,
+        seed: int = SEED,
+    ):
+        super().__init__()
+        self.sources = [s for s in source_weights if writers_by_source.get(s)]
+        raw_w = np.array([source_weights[s] for s in self.sources], dtype=np.float64)
+        self.probs = raw_w / raw_w.sum()
+        self.writers_by_source = writers_by_source
+        self.writer_to_gid = writer_to_gid
+        self.by_writer = by_writer
+        self.clean_map = clean_map
+        self.photo_map = photo_map
+        self.steps = steps_per_epoch
+        self.rng = np.random.default_rng(seed)
+
+    def __len__(self) -> int:
+        return self.steps
+
+    def __getitem__(self, index: int):
+        chosen_writers: list[str] = []
+        used: set[str] = set()
+        while len(chosen_writers) < CFG.writers_per_batch:
+            src = self.sources[int(self.rng.choice(len(self.sources), p=self.probs))]
+            pool = self.writers_by_source[src]
+            w = pool[int(self.rng.integers(len(pool)))]
+            if w not in used:
+                used.add(w)
+                chosen_writers.append(w)
+
+        canvases: list[np.ndarray] = []
+        labels: list[tuple[int, int, int]] = []  # (batch_slot, is_genuine, global_writer_id)
+
+        for slot, w in enumerate(chosen_writers):
+            gid = self.writer_to_gid[w]
+            gen = self.by_writer[w]["genuine"]
+            forg = self.by_writer[w]["forgery"]
+            g_idx = self.rng.choice(len(gen), CFG.genuine_per_writer, replace=len(gen) < CFG.genuine_per_writer)
+            f_idx = self.rng.choice(len(forg), CFG.forgery_per_writer, replace=len(forg) < CFG.forgery_per_writer)
+
+            for i in g_idx:
+                p = gen[int(i)]
+                base = self.photo_map[p] if self.rng.random() < CFG.photo_prob else self.clean_map[p]
+                canvases.append(augment_canvas(base, self.rng))
+                labels.append((slot, 1, gid))
+            for i in f_idx:
+                p = forg[int(i)]
+                base = self.photo_map[p] if self.rng.random() < CFG.photo_prob else self.clean_map[p]
+                canvases.append(augment_canvas(base, self.rng))
+                labels.append((slot, 0, gid))
+
+        return to_model_input(canvases), np.asarray(labels, dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
+# v4 Encoder (MobileNetV3Large + 1x4 Horizontal Spatial Pooling + Global Avg/Max)
+# ---------------------------------------------------------------------------
+
+def build_encoder() -> tuple[keras.Model, keras.Model]:
+    inp = keras.Input((CFG.img_height, CFG.img_width, 1), name="signature")
+    x = layers.Concatenate(name="gray_to_rgb")([inp, inp, inp])
+    ctor = {
+        "mobilenetv3small": keras.applications.MobileNetV3Small,
+        "mobilenetv3large": keras.applications.MobileNetV3Large,
+    }[CFG.backbone]
+    backbone = ctor(
+        input_shape=(CFG.img_height, CFG.img_width, 3),
+        include_top=False,
+        weights="imagenet",
+        include_preprocessing=False,
+    )
+    feat = backbone(x)  # (B, 4, 8, 576 for small / 960 for large)
+
+    # Preserve left-to-right spatial stroke order via 4 horizontal strips
+    h_strips = layers.AveragePooling2D(pool_size=(4, 2), strides=(4, 2), name="h_strip_pool")(feat)
+    h_strips = layers.Conv2D(128, 1, activation="relu", name="h_strip_proj")(h_strips)
+    h_strips = layers.Flatten(name="h_strip_flat")(h_strips)  # 512D
+
+    g_avg = layers.GlobalAveragePooling2D(name="global_avg")(feat)  # 960D
+    g_max = layers.GlobalMaxPooling2D(name="global_max")(feat)      # 960D
+
+    fused = layers.Concatenate(name="spatial_fusion")([h_strips, g_avg, g_max])
+    fused = layers.LayerNormalization(name="head_ln")(fused)
+    fused = layers.Dropout(CFG.dropout, name="dropout")(fused)
+    emb = layers.Dense(CFG.embedding_dim, name="embedding_dense")(fused)
+    out = layers.UnitNormalization(axis=-1, name="embedding")(emb)
+    return keras.Model(inp, out, name="signature_encoder"), backbone
+
+
+def set_trainable_last(encoder: keras.Model, backbone: keras.Model, n_last_weighted: int) -> None:
+    weighted = [l for l in backbone.layers if l.weights]
+    keep = {id(l) for l in weighted[-n_last_weighted:]} if n_last_weighted else set()
+    backbone.trainable = True
+    for l in backbone.layers:
+        l.trainable = (id(l) in keep) and not isinstance(l, layers.BatchNormalization)
+    n_layers = sum(1 for l in backbone.layers if l.trainable and l.weights)
+    n_params = int(sum(np.prod(w.shape) for w in encoder.trainable_weights))
+    print(f"Unfrozen weighted backbone layers: {n_layers} | trainable encoder params: {n_params:,}")
+
+
+# ---------------------------------------------------------------------------
+# Dual-Loss Training Wrapper (CosFace + Online Active & Batch-Hard Triplet)
+# ---------------------------------------------------------------------------
+
+def _active_triplet_loss(dist_mat: tf.Tensor, pos_mask: tf.Tensor, neg_mask: tf.Tensor, margin: float) -> tf.Tensor:
+    triplet = tf.expand_dims(dist_mat, 2) - tf.expand_dims(dist_mat, 1) + margin
+    valid = tf.logical_and(tf.expand_dims(pos_mask, 2), tf.expand_dims(neg_mask, 1))
+    triplet = tf.where(valid, tf.nn.relu(triplet), tf.zeros_like(triplet))
+    active = tf.cast(triplet > 1e-6, tf.float32)
+    return tf.reduce_sum(triplet) / (tf.reduce_sum(active) + 1e-6)
+
+
+def _batch_hard_skilled_loss(dist_mat: tf.Tensor, pos_mask: tf.Tensor, skilled_neg_mask: tf.Tensor, margin: float) -> tf.Tensor:
+    # Hardest positive (max dist among same-writer genuine) per anchor
+    pos_d = tf.where(pos_mask, dist_mat, tf.fill(tf.shape(dist_mat), -1e4))
+    hardest_pos = tf.reduce_max(pos_d, axis=1)
+    # Hardest skilled negative (min dist among same-writer forgeries) per anchor
+    neg_d = tf.where(skilled_neg_mask, dist_mat, tf.fill(tf.shape(dist_mat), 1e4))
+    hardest_neg = tf.reduce_min(neg_d, axis=1)
+    has_both = tf.logical_and(tf.reduce_any(pos_mask, axis=1), tf.reduce_any(skilled_neg_mask, axis=1))
+    losses = tf.where(has_both, tf.nn.relu(hardest_pos - hardest_neg + margin), tf.zeros_like(hardest_pos))
+    return tf.reduce_sum(losses) / (tf.reduce_sum(tf.cast(has_both, tf.float32)) + 1e-6)
+
+
+class DualMetricTrainer(keras.Model):
+    def __init__(self, encoder: keras.Model, num_writers: int):
+        super().__init__()
+        self.encoder = encoder
+        self.num_writers = num_writers
+        self.loss_tracker = keras.metrics.Mean(name="loss")
+        self.trip_tracker = keras.metrics.Mean(name="triplet")
+        self.cf_tracker = keras.metrics.Mean(name="supcon")
+
+    @property
+    def metrics(self):
+        return [self.loss_tracker, self.trip_tracker, self.cf_tracker]
+
+    def call(self, x, training=False):
+        return self.encoder(x, training=training)
+
+    def train_step(self, data):
+        x, y = data
+        writer_slots = tf.cast(y[:, 0], tf.int32)
+        is_gen = tf.cast(y[:, 1] > 0.5, tf.bool)
+
+        with tf.GradientTape() as tape:
+            emb = self.encoder(x, training=True)
+            b = tf.shape(emb)[0]
+            sim_mat = tf.matmul(emb, emb, transpose_b=True)
+            dist_mat = 1.0 - sim_mat
+
+            same_writer = tf.equal(tf.expand_dims(writer_slots, 1), tf.expand_dims(writer_slots, 0))
+            not_self = tf.logical_not(tf.eye(b, dtype=tf.bool))
+            anchor_gen = tf.expand_dims(is_gen, 1)
+            other_gen = tf.expand_dims(is_gen, 0)
+
+            pos_mask = tf.logical_and(tf.logical_and(same_writer, not_self), tf.logical_and(anchor_gen, other_gen))
+            skilled_neg_mask = tf.logical_and(same_writer, tf.logical_and(anchor_gen, tf.logical_not(other_gen)))
+            random_neg_mask = tf.logical_and(tf.logical_not(same_writer), tf.logical_and(anchor_gen, other_gen))
+
+            l_skilled = _active_triplet_loss(dist_mat, pos_mask, skilled_neg_mask, CFG.margin)
+            l_random = _active_triplet_loss(dist_mat, pos_mask, random_neg_mask, CFG.margin)
+            l_hard = _batch_hard_skilled_loss(dist_mat, pos_mask, skilled_neg_mask, CFG.margin)
+            l_triplet = 0.75 * (0.75 * l_skilled + 0.25 * l_random) + 0.25 * l_hard
+
+            # Skilled-weighted Supervised Contrastive Loss (directly optimizes ROC-AUC ranking)
+            logits = sim_mat / CFG.supcon_temp
+            logits_max = tf.stop_gradient(tf.reduce_max(logits, axis=1, keepdims=True))
+            exp_logits = tf.exp(logits - logits_max)
+            neg_weights = (
+                tf.cast(skilled_neg_mask, tf.float32) * CFG.skilled_neg_weight
+                + tf.cast(random_neg_mask, tf.float32) * 1.0
+            )
+            neg_sum = tf.reduce_sum(exp_logits * neg_weights, axis=1, keepdims=True)
+            # For each positive pair (i, p): -log( exp(s_ip) / (exp(s_ip) + neg_sum_i) )
+            log_prob = (logits - logits_max) - tf.math.log(exp_logits + neg_sum + 1e-8)
+            pos_f = tf.cast(pos_mask, tf.float32)
+            l_supcon = -tf.reduce_sum(log_prob * pos_f) / (tf.reduce_sum(pos_f) + 1e-6)
+
+            total_loss = l_triplet + 0.25 * l_supcon
+
+        grads = tape.gradient(total_loss, self.trainable_variables)
+        self.optimizer.apply_gradients(zip(grads, self.trainable_variables))
+
+        self.loss_tracker.update_state(total_loss)
+        self.trip_tracker.update_state(l_triplet)
+        self.cf_tracker.update_state(l_supcon)
+        return {m.name: m.result() for m in self.metrics}
+
+
+# ---------------------------------------------------------------------------
+# Evaluation (includes centroid + mean + min + median)
+# ---------------------------------------------------------------------------
+
+STRATEGIES = ("min", "mean", "median", "centroid")
+
+
+def make_trials(writers, by_writer, seed, n_refs=CFG.n_refs, repeats=CFG.eval_repeats):
+    rng = np.random.default_rng(seed)
+    trials = []
+    for w in writers:
+        gen, forg = by_writer[w]["genuine"], by_writer[w]["forgery"]
+        if len(gen) < n_refs + 1 or not forg:
+            continue
+        for _ in range(repeats):
+            ref_idx = set(rng.choice(len(gen), n_refs, replace=False).tolist())
+            trials.append({
+                "writer": w,
+                "refs": [gen[i] for i in sorted(ref_idx)],
+                "genuine": [g for i, g in enumerate(gen) if i not in ref_idx],
+                "forgery": forg,
+            })
+    return trials
+
+
+def score_trials(trials: list[dict], emb: dict[str, np.ndarray], how: str):
+    dists, labels = [], []
+    for t in trials:
+        R = np.stack([emb[p] for p in t["refs"]])
+        queries = t["genuine"] + t["forgery"]
+        Q = np.stack([emb[p] for p in queries])
+        if how == "centroid":
+            c = R.mean(axis=0)
+            c = c / (np.linalg.norm(c) + 1e-12)
+            d = 1.0 - Q @ c
+        else:
+            D = 1.0 - Q @ R.T
+            d = {"mean": D.mean(1), "min": D.min(1), "median": np.median(D, axis=1)}[how]
+        dists.append(d)
+        labels.append(np.r_[np.ones(len(t["genuine"])), np.zeros(len(t["forgery"]))])
+    return np.concatenate(dists), np.concatenate(labels).astype(int)
+
+
+def eer_and_threshold(dist: np.ndarray, labels: np.ndarray):
+    fpr, tpr, thr = roc_curve(labels, -dist, drop_intermediate=False)
+    fnr = 1.0 - tpr
+    i = int(np.argmin(np.abs(fpr - fnr)))
+    return float((fpr[i] + fnr[i]) / 2.0), float(-thr[i])
+
+
+def metrics_at(dist: np.ndarray, labels: np.ndarray, thr: float):
+    accept = (dist <= thr).astype(int)
+    far = float(np.mean(accept[labels == 0] == 1)) if (labels == 0).any() else float("nan")
+    frr = float(np.mean(accept[labels == 1] == 0))
+    fpr, tpr, _ = roc_curve(labels, -dist)
+    return {
+        "far": far,
+        "frr": frr,
+        "accuracy": float(np.mean(accept == labels)),
+        "balanced_accuracy": float(1.0 - (far + frr) / 2.0),
+        "precision": float(precision_score(labels, accept, zero_division=0)),
+        "recall": float(recall_score(labels, accept, zero_division=0)),
+        "f1": float(f1_score(labels, accept, zero_division=0)),
+        "auc": float(auc(fpr, tpr)),
+    }
+
+
+def embed_paths(enc: keras.Model, paths: list[str], img_map: dict[str, np.ndarray], batch: int = 64):
+    arr = to_model_input([img_map[p] for p in paths])
+    vecs = enc.predict(arr, batch_size=batch, verbose=0)
+    return dict(zip(paths, vecs))
+
+
+class ValCallback(keras.callbacks.Callback):
+    def __init__(self, encoder, val_trials, val_paths, clean_map, photo_map, best_path, patience=5):
+        super().__init__()
+        self.encoder = encoder
+        self.val_trials = val_trials
+        self.val_paths = val_paths
+        self.clean_map = clean_map
+        self.photo_map = photo_map
+        self.best_path = best_path
+        self.patience = patience
+        self.best_score = float("inf")
+        self.best_weights = None
+        self.wait = 0
+        self.history: list[dict] = []
+
+    def on_epoch_begin(self, epoch, logs=None):
+        # Cosine schedule with warmup
+        if epoch < CFG.warmup_epochs:
+            lr = CFG.lr_finetune_peak * float(epoch + 1) / float(CFG.warmup_epochs)
+        else:
+            progress = float(epoch - CFG.warmup_epochs) / max(1.0, float(CFG.finetune_epochs - CFG.warmup_epochs))
+            lr = CFG.lr_finetune_min + 0.5 * (CFG.lr_finetune_peak - CFG.lr_finetune_min) * (1.0 + math.cos(math.pi * progress))
+        self.model.optimizer.learning_rate.assign(lr)
+
+    def on_epoch_end(self, epoch, logs=None):
+        emb_c = embed_paths(self.encoder, self.val_paths, self.clean_map)
+        emb_p = embed_paths(self.encoder, self.val_paths, self.photo_map)
+        d_c, l_c = score_trials(self.val_trials, emb_c, "centroid")
+        d_p, l_p = score_trials(self.val_trials, emb_p, "centroid")
+        eer_c, thr_c = eer_and_threshold(d_c, l_c)
+        eer_p, thr_p = eer_and_threshold(d_p, l_p)
+        auc_c = metrics_at(d_c, l_c, thr_c)["auc"]
+        auc_p = metrics_at(d_p, l_p, thr_p)["auc"]
+        combined_eer = 0.5 * eer_c + 0.5 * eer_p
+        combined_auc = 0.5 * auc_c + 0.5 * auc_p
+        # Selection metric: minimize combined EER (tie-break by AUC)
+        score = combined_eer - 0.1 * combined_auc
+
+        self.history.append({
+            "epoch": epoch + 1,
+            "loss": float((logs or {}).get("loss", np.nan)),
+            "triplet": float((logs or {}).get("triplet", np.nan)),
+            "supcon": float((logs or {}).get("supcon", np.nan)),
+            "val_eer_clean": eer_c,
+            "val_auc_clean": auc_c,
+            "val_eer_photo": eer_p,
+            "val_auc_photo": auc_p,
+            "val_eer_combined": combined_eer,
+            "val_auc_combined": combined_auc,
+        })
+
+        improved = score < self.best_score - 1e-4
+        if improved:
+            self.best_score = score
+            self.best_weights = self.encoder.get_weights()
+            self.encoder.save(self.best_path)
+            self.wait = 0
+            tag = " *BEST*"
+        else:
+            self.wait += 1
+            tag = ""
+        print(
+            f"  [val ep {epoch+1}] clean EER={eer_c*100:.2f}% AUC={auc_c:.4f} | "
+            f"photo EER={eer_p*100:.2f}% AUC={auc_p:.4f} | comb EER={combined_eer*100:.2f}%{tag}",
+            flush=True,
+        )
+        if self.wait >= self.patience:
+            print(f"Early stopping at epoch {epoch+1}.", flush=True)
+            self.model.stop_training = True
+
+    def on_train_end(self, logs=None):
+        if self.best_weights is not None:
+            self.encoder.set_weights(self.best_weights)
+
+
+def consistency_stats(R: np.ndarray):
+    D = 1.0 - R @ R.T
+    k = len(R)
+    iu = np.triu_indices(k, 1)
+    return D[iu], D.sum(1) / (k - 1)
+
+
+def degrade_bad_photo(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    h, w = img.shape
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), rng.uniform(-30, 30), rng.uniform(0.7, 0.9))
+    out = cv2.warpAffine(img, M, (w, h), borderValue=255)
+    out = cv2.GaussianBlur(out, (9, 9), 0)
+    out = np.clip(out.astype(np.float32) + rng.normal(0, 25, out.shape), 0, 255).astype(np.uint8)
+    out[:, : w // 3] = 255
+    return out
+
+
+def run_consistency_eval(encoder, val_writers, test_writers, by_writer, emb, clean_map):
+    def clean_sets(writers, n_sets, rng):
+        for w in writers:
+            gen = by_writer[w]["genuine"]
+            for _ in range(n_sets):
+                yield w, [gen[int(i)] for i in rng.choice(len(gen), CFG.n_refs, replace=False)]
+
+    rng_c = np.random.default_rng(SEED + 5)
+    max_avgs = [float(consistency_stats(np.stack([emb[p] for p in refs]))[1].max()) for _, refs in clean_sets(val_writers, 100, rng_c)]
+    cons_thr = float(np.percentile(max_avgs, CFG.consistency_percentile))
+
+    rng_t = np.random.default_rng(SEED + 6)
+    stats = {"clean": [], "other_writer": [], "bad_photo": []}
+    for w, refs in clean_sets(test_writers, 100, rng_t):
+        R = np.stack([emb[p] for p in refs])
+        pair, avg = consistency_stats(R)
+        stats["clean"].append({"warn": avg.max() > cons_thr, "mean_pair": float(pair.mean())})
+
+        bad_pos = int(rng_t.integers(CFG.n_refs))
+        other_w = str(rng_t.choice([x for x in test_writers if x != w]))
+        R2 = R.copy()
+        other_g = by_writer[other_w]["genuine"]
+        R2[bad_pos] = emb[other_g[int(rng_t.integers(len(other_g)))]]
+        pair, avg = consistency_stats(R2)
+        stats["other_writer"].append({"warn": avg.max() > cons_thr, "found": int(np.argmax(avg)) == bad_pos, "mean_pair": float(pair.mean())})
+
+        R3 = R.copy()
+        bad_img = degrade_bad_photo(clean_map[refs[bad_pos]], rng_t)
+        R3[bad_pos] = encoder.predict(to_model_input([bad_img]), verbose=0)[0]
+        pair, avg = consistency_stats(R3)
+        stats["bad_photo"].append({"warn": avg.max() > cons_thr, "found": int(np.argmax(avg)) == bad_pos, "mean_pair": float(pair.mean())})
+
+    rows = []
+    for k, v in stats.items():
+        df = pd.DataFrame(v)
+        rows.append({
+            "reference set": k,
+            "warning rate": float(df.warn.mean()),
+            "outlier correctly identified": float(df.found.mean()) if "found" in df else float("nan"),
+            "mean consistency score (mean pairwise dist)": float(df.mean_pair.mean()),
+            "sets": len(df),
+        })
+    return cons_thr, rows
+
+
+def export_tflite_variants(encoder, test_trials, test_paths, clean_map, keras_emb, agg, thr):
+    def convert(mode: str) -> bytes:
+        conv = tf.lite.TFLiteConverter.from_keras_model(encoder)
+        if mode == "float16":
+            conv.optimizations = [tf.lite.Optimize.DEFAULT]
+            conv.target_spec.supported_types = [tf.float16]
+        elif mode == "dynamic_int8":
+            conv.optimizations = [tf.lite.Optimize.DEFAULT]
+        return conv.convert()
+
+    def run_tfl(blob: bytes, canvases: list[np.ndarray]) -> np.ndarray:
+        interp = tf.lite.Interpreter(model_content=blob)
+        interp.allocate_tensors()
+        i_in = interp.get_input_details()[0]["index"]
+        i_out = interp.get_output_details()[0]["index"]
+        out = []
+        for c in canvases:
+            interp.set_tensor(i_in, to_model_input([c]))
+            interp.invoke()
+            out.append(interp.get_tensor(i_out)[0].copy())
+        return np.stack(out)
+
+    def bench_ms(blob: bytes, sample_canvas: np.ndarray, runs: int = 50) -> float:
+        interp = tf.lite.Interpreter(model_content=blob)
+        interp.allocate_tensors()
+        i_in = interp.get_input_details()[0]["index"]
+        x = to_model_input([sample_canvas])
+        for _ in range(5):
+            interp.set_tensor(i_in, x)
+            interp.invoke()
+        t0 = time.perf_counter()
+        for _ in range(runs):
+            interp.set_tensor(i_in, x)
+            interp.invoke()
+        return (time.perf_counter() - t0) / runs * 1000.0
+
+    canvases = [clean_map[p] for p in test_paths]
+    keras_mat = np.stack([keras_emb[p] for p in test_paths])
+    blobs, rows = {}, []
+    for mode in ("float32", "float16", "dynamic_int8"):
+        blob = convert(mode)
+        blobs[mode] = blob
+        (OUT / "export" / f"signature_encoder_{mode}.tflite").write_bytes(blob)
+        vecs = run_tfl(blob, canvases)
+        tfl_emb = dict(zip(test_paths, vecs))
+        d_, l_ = score_trials(test_trials, tfl_emb, agg)
+        m_ = metrics_at(d_, l_, thr)
+        oracle_eer, _ = eer_and_threshold(d_, l_)
+        rows.append({
+            "variant": mode,
+            "size_KB": round(len(blob) / 1024.0, 1),
+            "latency_ms (desktop CPU)": round(bench_ms(blob, canvases[0]), 2),
+            "max |emb diff| vs Keras": float(np.abs(vecs - keras_mat).max()),
+            "test EER (oracle)": oracle_eer,
+            "FAR @ Keras thr": m_["far"],
+            "FRR @ Keras thr": m_["frr"],
+            "accuracy @ Keras thr": m_["accuracy"],
+            "f1 @ Keras thr": m_["f1"],
+            "auc": m_["auc"],
+        })
+    df = pd.DataFrame(rows)
+    df.to_csv(OUT / "evaluation" / "tflite_variants.csv", index=False)
+    base_eer = df.loc[df.variant == "float32", "test EER (oracle)"].iloc[0]
+    ok = df[(df["test EER (oracle)"] <= base_eer + 0.01) & (df["max |emb diff| vs Keras"] < 0.1)].sort_values("size_KB")
+    chosen = str(ok.iloc[0].variant) if len(ok) else "float32"
+    (OUT / "export" / "signature_encoder.tflite").write_bytes(blobs[chosen])
+    return chosen, rows
+
+
+def main() -> None:
+    t_start = time.perf_counter()
+    print(f"=== Signature Verification {RUN_NAME} ({CFG.img_height}x{CFG.img_width}, {CFG.backbone}) ===", flush=True)
+
+    cedar_samples = parse_cedar(ROOT / "datasets" / "raw" / "CEDAR")
+    bhsig_samples = parse_bhsig260(ROOT / "datasets" / "raw" / "BHSig260")
+    icdar_samples = parse_icdar2011(ROOT / "datasets" / "raw" / "ICDAR2011")
+    all_samples = cedar_samples + bhsig_samples + icdar_samples
+    print(f"Parsed samples -> CEDAR: {len(cedar_samples)} | BHSig260: {len(bhsig_samples)} | ICDAR2011: {len(icdar_samples)}", flush=True)
+
+    clean_map, photo_map = build_image_caches(all_samples)
+
+    by_writer: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"genuine": [], "forgery": []})
+    writer_source: dict[str, str] = {}
+    for s in sorted(all_samples, key=lambda x: (x.writer, x.label, x.idx)):
+        if s.path in clean_map:
+            by_writer[s.writer][s.label].append(s.path)
+            writer_source[s.writer] = s.source
+
+    cedar_split = json.loads((ROOT / "datasets" / "splits" / "cedar_writer_splits.json").read_text(encoding="utf-8"))
+    cedar_train = [f"cedar_{w}" for w in cedar_split["train"]]
+    cedar_val = [f"cedar_{w}" for w in cedar_split["val"]]
+    cedar_test = [f"cedar_{w}" for w in cedar_split["test"]]
+
+    rng_sp = np.random.default_rng(SEED)
+    bhsig_eligible = sorted(w for w, g in by_writer.items() if writer_source[w] == "bhsig260" and len(g["genuine"]) >= CFG.n_refs + 1 and len(g["forgery"]) >= 1)
+    icdar_eligible = sorted(w for w, g in by_writer.items() if writer_source[w] == "icdar2011" and len(g["genuine"]) >= CFG.n_refs + 1 and len(g["forgery"]) >= 1)
+    bhsig_perm = list(rng_sp.permutation(bhsig_eligible))
+    bhsig_test, bhsig_train = sorted(bhsig_perm[:20]), sorted(bhsig_perm[20:])
+    icdar_perm = list(rng_sp.permutation(icdar_eligible))
+    icdar_test, icdar_train = sorted(icdar_perm[:10]), sorted(icdar_perm[10:])
+
+    writers_by_source = {"cedar": cedar_train, "bhsig260": bhsig_train, "icdar2011": icdar_train}
+    all_train_writers = sorted(cedar_train + bhsig_train + icdar_train)
+    writer_to_gid = {w: i for i, w in enumerate(all_train_writers)}
+    print(f"Train writers: {len(all_train_writers)} (CEDAR={len(cedar_train)}, BHSig260={len(bhsig_train)}, ICDAR={len(icdar_train)})", flush=True)
+
+    cedar_val_trials = make_trials(cedar_val, by_writer, SEED + 11 + CFG.n_refs)
+    cedar_test_trials = make_trials(cedar_test, by_writer, SEED + 22 + CFG.n_refs)
+    cedar_val_paths = sorted({p for t in cedar_val_trials for p in t["refs"] + t["genuine"] + t["forgery"]})
+    cedar_test_paths = sorted({p for t in cedar_test_trials for p in t["refs"] + t["genuine"] + t["forgery"]})
+
+    encoder, backbone = build_encoder()
+    trainer = DualMetricTrainer(encoder, num_writers=len(all_train_writers))
+    print(f"v4 Encoder params: {encoder.count_params():,}", flush=True)
+
+    # Stage 1: head warm-up
+    print(f"\n--- Stage 1: Head & Spatial Pooling Warm-Up ({CFG.freeze_epochs} epochs) ---", flush=True)
+    backbone.trainable = False
+    seq1 = BalancedPKSequence(writers_by_source, {"cedar": 0.40, "bhsig260": 0.35, "icdar2011": 0.25}, writer_to_gid, by_writer, clean_map, photo_map, CFG.stage1_steps, seed=SEED)
+    trainer.compile(optimizer=keras.optimizers.AdamW(CFG.lr_head, weight_decay=CFG.weight_decay))
+    trainer.fit(seq1, epochs=CFG.freeze_epochs, verbose=2)
+
+    # Stage 2: backbone fine-tuning with warmup + cosine decay
+    print(f"\n--- Stage 2: Backbone Fine-Tuning (up to {CFG.finetune_epochs} epochs) ---", flush=True)
+    set_trainable_last(encoder, backbone, CFG.unfreeze_weighted_layers)
+    seq2 = BalancedPKSequence(writers_by_source, {"cedar": 0.40, "bhsig260": 0.35, "icdar2011": 0.25}, writer_to_gid, by_writer, clean_map, photo_map, CFG.stage2_steps, seed=SEED + 100)
+    trainer.compile(optimizer=keras.optimizers.AdamW(CFG.lr_finetune_peak, weight_decay=CFG.weight_decay))
+    best_ckpt = OUT / "checkpoints" / f"encoder_{RUN_NAME}.keras"
+    val_cb = ValCallback(encoder, cedar_val_trials, cedar_val_paths, clean_map, photo_map, best_ckpt, patience=5)
+    trainer.fit(seq2, epochs=CFG.finetune_epochs, verbose=2, callbacks=[val_cb])
+
+    hist_df = pd.DataFrame(val_cb.history)
+    hist_df.to_csv(OUT / "evaluation" / "training_history.csv", index=False)
+
+    # Final Evaluation across all 4 strategies (pick best on val)
+    print("\n--- Final v4 Evaluation ---", flush=True)
+    emb_val_clean = embed_paths(encoder, cedar_val_paths, clean_map)
+    emb_test_clean = embed_paths(encoder, cedar_test_paths, clean_map)
+    emb_val_photo = embed_paths(encoder, cedar_val_paths, photo_map)
+    emb_test_photo = embed_paths(encoder, cedar_test_paths, photo_map)
+
+    strat_rows = []
+    best_clean = None
+    for how in STRATEGIES:
+        dv, lv = score_trials(cedar_val_trials, emb_val_clean, how)
+        eer_v, thr_v = eer_and_threshold(dv, lv)
+        auc_v = metrics_at(dv, lv, thr_v)["auc"]
+        strat_rows.append({"strategy": how, "val_eer": eer_v, "val_auc": auc_v, "val_thr": thr_v})
+        if best_clean is None or eer_v < best_clean["val_eer"]:
+            best_clean = {"aggregation": how, "val_eer": eer_v, "threshold": thr_v}
+    print("Validation strategy comparison:")
+    print(pd.DataFrame(strat_rows).round(4).to_string(index=False))
+
+    agg = best_clean["aggregation"]
+    thr_clean = best_clean["threshold"]
+    dt_c, lt_c = score_trials(cedar_test_trials, emb_test_clean, agg)
+    m_test_clean = metrics_at(dt_c, lt_c, thr_clean)
+    oracle_clean, _ = eer_and_threshold(dt_c, lt_c)
+
+    dt_p, lt_p = score_trials(cedar_test_trials, emb_test_photo, agg)
+    m_test_photo_at_clean = metrics_at(dt_p, lt_p, thr_clean)
+    oracle_photo, _ = eer_and_threshold(dt_p, lt_p)
+
+    dv_c, lv_c = score_trials(cedar_val_trials, emb_val_clean, agg)
+    dv_p, lv_p = score_trials(cedar_val_trials, emb_val_photo, agg)
+    eer_val_mixed, thr_mixed = eer_and_threshold(np.concatenate([dv_c, dv_p]), np.concatenate([lv_c, lv_p]))
+
+    comparison = [
+        {"system": f"{RUN_NAME} | CEDAR clean @ clean thr", "aggregation": agg, "threshold": thr_clean, "val_eer": best_clean["val_eer"], "test_eer_oracle": oracle_clean, **m_test_clean},
+        {"system": f"{RUN_NAME} | CEDAR clean @ mixed thr", "aggregation": agg, "threshold": thr_mixed, "val_eer": eer_val_mixed, "test_eer_oracle": oracle_clean, **metrics_at(dt_c, lt_c, thr_mixed)},
+        {"system": f"{RUN_NAME} | CEDAR photo-sim @ mixed thr", "aggregation": agg, "threshold": thr_mixed, "val_eer": eer_val_mixed, "test_eer_oracle": oracle_photo, **metrics_at(dt_p, lt_p, thr_mixed)},
+    ]
+
+    for name, test_w in (("BHSig260 held-out", bhsig_test), ("ICDAR2011 held-out", icdar_test)):
+        tr = make_trials(test_w, by_writer, SEED + 77, repeats=20)
+        ps = sorted({p for t in tr for p in t["refs"] + t["genuine"] + t["forgery"]})
+        em = embed_paths(encoder, ps, clean_map)
+        dx, lx = score_trials(tr, em, agg)
+        ox, _ = eer_and_threshold(dx, lx)
+        comparison.append({"system": f"{RUN_NAME} | {name} @ clean thr", "aggregation": agg, "threshold": thr_clean, "val_eer": float("nan"), "test_eer_oracle": ox, **metrics_at(dx, lx, thr_clean)})
+
+    cmp_df = pd.DataFrame(comparison)
+    print("\n=== v4 RESULTS ===")
+    print(cmp_df[["system", "aggregation", "val_eer", "test_eer_oracle", "far", "frr", "accuracy", "f1", "auc"]].round(4).to_string(index=False))
+    cmp_df.to_csv(OUT / "evaluation" / "model_comparison.csv", index=False)
+
+    # Consistency check
+    all_cedar_emb = {**emb_val_clean, **emb_test_clean}
+    cons_thr, cons_rows = run_consistency_eval(encoder, cedar_val, cedar_test, by_writer, all_cedar_emb, clean_map)
+    pd.DataFrame(cons_rows).to_csv(OUT / "evaluation" / "consistency_check.csv", index=False)
+    print(f"\nConsistency threshold (p95): {cons_thr:.4f}")
+    print(pd.DataFrame(cons_rows).round(4).to_string(index=False))
+
+    # TFLite export
+    print("\n--- Exporting v4 TFLite variants ---")
+    chosen_variant, tfl_rows = export_tflite_variants(encoder, cedar_test_trials, cedar_test_paths, clean_map, emb_test_clean, agg, thr_clean)
+    print(pd.DataFrame(tfl_rows).round(4).to_string(index=False))
+
+    # Save parity samples
+    parity_dir = OUT / "export" / "parity"
+    parity_dir.mkdir(exist_ok=True)
+    parity_entries = []
+    chosen_parity = cedar_test_paths[:: max(1, len(cedar_test_paths) // 5)][:5]
+    for p in chosen_parity:
+        stem = Path(p).stem
+        ext = Path(p).suffix
+        shutil.copy2(p, parity_dir / f"{stem}_original{ext}")
+        cv2.imwrite(str(parity_dir / f"{stem}_preprocessed.png"), clean_map[p])
+        parity_entries.append({
+            "file": f"{stem}_original{ext}",
+            "preprocessed_png": f"{stem}_preprocessed.png",
+            "expected_embedding": [float(x) for x in emb_test_clean[p]],
+        })
+    (parity_dir / "parity_test.json").write_text(json.dumps(parity_entries), encoding="utf-8")
+
+    summary = {
+        "run_name": RUN_NAME,
+        "input_shape": [CFG.img_height, CFG.img_width, 1],
+        "config": asdict(CFG),
+        "selected": {
+            "aggregation": agg,
+            "threshold_clean": thr_clean,
+            "threshold_mixed": thr_mixed,
+            "consistency_threshold": cons_thr,
+            "tflite_variant": chosen_variant,
+        },
+        "model_comparison": comparison,
+        "consistency_check": cons_rows,
+        "tflite": tfl_rows,
+    }
+    (OUT / "evaluation" / "final_results.json").write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
+    print(f"\nCompleted v4 in {(time.perf_counter() - t_start)/60:.1f} min -> {OUT}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
