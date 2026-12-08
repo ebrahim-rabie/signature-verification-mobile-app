@@ -17,7 +17,9 @@
 \usepackage{fancyhdr}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{xurl}
 \usepackage[hidelinks,colorlinks=true,linkcolor=navy,citecolor=navy,urlcolor=navy]{hyperref}
+\urlstyle{tt}
 
 % --- Color Palette & Styling ---
 \definecolor{navy}{HTML}{1E3A5F}
@@ -70,14 +72,16 @@ To be practical and privacy-preserving on mobile devices, the system must satisf
 \end{enumerate}
 
 % =========================================================================
-\section{Iterative Engineering Evolution (v1 $\rightarrow$ v2 $\rightarrow$ v3)}
+\section{Iterative Engineering Evolution (v1 \texorpdfstring{$\rightarrow$}{->} v2 \texorpdfstring{$\rightarrow$}{->} v3)}
 Development proceeded iteratively using a strictly frozen CEDAR split (36 train / 11 validation / 8 test writers) so that every model upgrade was evaluated fairly on identical unseen writers. Table~\ref{tab:evolution} summarizes the progression from the handcrafted HOG baseline and initial v1 notebook to the shipped \textbf{v3} multi-dataset encoder.
 
 \begin{table}[htbp]
   \centering
   \caption{Iterative model evolution evaluated on the sealed 8-writer CEDAR test split (50 random 3-reference draws per writer).}
   \label{tab:evolution}
-  \footnotesize
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \resizebox{\textwidth}{!}{%
   \begin{tabular}{@{}llllcc@{}}
     \toprule
     \textbf{Iteration} & \textbf{Input} & \textbf{Training Data} & \textbf{Loss \& Augmentation} & \textbf{Test EER} & \textbf{Test AUC} \\
@@ -87,7 +91,8 @@ Development proceeded iteratively using a strictly frozen CEDAR split (36 train 
     v2 (Photo-Aug) & $128 \times 128$ & CEDAR (36 writers) & Pre-preproc phone-photo sim & $\approx$19.5\% & $\approx$0.885 \\
     \textbf{v3 (Shipped)} & \textbf{$128 \times 256$} & \textbf{CEDAR + BHSig260 + ICDAR} & \textbf{Balanced PK, active triplet, photo sim} & \textbf{17.94\%} & \textbf{0.8981} \\
     \bottomrule
-  \end{tabular}
+  \end{tabular}%
+  }
 \end{table}
 
 Two architectural findings drove the major gain in \textbf{v3}: (1)~switching from a square $128 \times 128$ canvas to a rectangular $128 \times 256$ letterbox avoided compressing wide horizontal signatures, and (2)~expanding training from 36 writers to 329 multi-script writers prevented overfitting while keeping CEDAR validation and test splits completely untouched.
@@ -95,16 +100,17 @@ Two architectural findings drove the major gain in \textbf{v3}: (1)~switching fr
 % =========================================================================
 \section{Datasets, Disjoint Splits, and Shared Preprocessing}
 \subsection{Multi-Dataset Writer-Disjoint Splits}
-To eliminate writer leakage, all writers are partitioned with zero overlap between training, validation, and testing (Table~\ref{tab:datasets}). CEDAR's 11 validation and 8 test writers remain frozen in \texttt{datasets/splits/cedar\_writer\_splits.json}.
+To eliminate writer leakage, all writers are partitioned with zero overlap between training, validation, and testing (Table~\ref{tab:datasets}). CEDAR's 11 validation and 8 test writers remain frozen in \texttt{datasets/\allowbreak splits/\allowbreak cedar\_writer\_splits.json}.
 
 \begin{table}[htbp]
   \centering
-  \caption{Strict writer-disjoint dataset splits used to train and evaluate v3.}
+  \caption{Strict writer-disjoint dataset splits (number of writers) used to train and evaluate v3.}
   \label{tab:datasets}
   \footnotesize
+  \setlength{\tabcolsep}{5pt}
   \begin{tabular}{@{}llrrrl@{}}
     \toprule
-    \textbf{Dataset} & \textbf{Script / Style} & \textbf{Train Writers} & \textbf{Val Writers} & \textbf{Test Writers} & \textbf{Role in v3} \\
+    \textbf{Dataset} & \textbf{Script / Style} & \textbf{Train} & \textbf{Val} & \textbf{Test} & \textbf{Role in v3} \\
     \midrule
     CEDAR~\cite{kalera2004cedar} & English cursive & 36 & 11 (sealed) & 8 (sealed) & Primary benchmark \& calibration \\
     BHSig260~\cite{pal2016bhsig260} & Bengali \& Hindi & 239 & 0 & 20 (held-out) & Cross-script stroke diversity \\
@@ -116,7 +122,7 @@ To eliminate writer leakage, all writers are partitioned with zero overlap betwe
 \end{table}
 
 \subsection{Shared Python / Android OpenCV Preprocessing Contract}
-Both Python (\texttt{scripts/train\_v3.py}, \texttt{Signature\_Verification\_Siamese\_v3.ipynb}) and Android Kotlin (\texttt{Preprocessor.kt} using OpenCV~4.13) implement the exact same $128 \times 256$ preprocessing contract:
+Both Python (\path{scripts/train_v3.py}, \path{Signature_Verification_Siamese_v3.ipynb}) and Android Kotlin (\path{Preprocessor.kt} using OpenCV~4.13) implement the exact same $128 \times 256$ preprocessing contract:
 \begin{enumerate}
   \item \textbf{Resolution \& Blur Guard:} Decode grayscale; reject if $\min(H, W) < 48$ px (and on-device if Laplacian variance $< 8.0$); downscale via \texttt{INTER\_AREA} if $\max(H, W) > 1600$ px.
   \item \textbf{Background Normalization:} Estimate paper illumination via $5 \times 5$ morphological dilation followed by median blur with odd kernel $k = \max(21, \lfloor \max(H, W) / 40 \rfloor)$, then compute normalized intensity $I_{\text{norm}} = \text{clip}(255 \cdot I / I_{\text{bg}}, 0, 255)$.
@@ -174,7 +180,9 @@ Table~\ref{tab:results} reports full test metrics across clean CEDAR scans, simu
   \centering
   \caption{Writer-independent 3-reference evaluation across all test splits (thresholds calibrated strictly on validation writers).}
   \label{tab:results}
-  \scriptsize
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\textwidth}{!}{%
   \begin{tabular}{@{}lcrrrrrrrr@{}}
     \toprule
     \textbf{System / Test Condition} & \textbf{Agg.} & \textbf{Thr} & \textbf{Val EER} & \textbf{Test EER} & \textbf{FAR} & \textbf{FRR} & \textbf{Acc.} & \textbf{F1} & \textbf{AUC} \\
@@ -188,7 +196,8 @@ Table~\ref{tab:results} reports full test metrics across clean CEDAR scans, simu
     v3 $|$ BHSig260 held-out @ clean thr & mean & 0.2781 & --- & 22.93\% & 43.53\% & 9.17\% & 70.62\% & 71.80\% & 0.8551 \\
     v3 $|$ ICDAR 2011 held-out @ clean thr & mean & 0.2781 & --- & 22.41\% & 35.75\% & 12.11\% & 75.11\% & 76.44\% & 0.8603 \\
     \bottomrule
-  \end{tabular}
+  \end{tabular}%
+  }
 \end{table}
 
 \begin{figure}[htbp]
@@ -199,7 +208,7 @@ Table~\ref{tab:results} reports full test metrics across clean CEDAR scans, simu
 \end{figure}
 
 \paragraph{Calibrated vs.\ App-Configured Decision Threshold.}
-On CEDAR validation writers, Equal Error Rate occurs at distance $0.2808$ (similarity $0.72$). For interactive mobile phone usability---including finger-drawn signatures on the on-screen drawing pad---the shipped app configuration (\texttt{mobile\_app/assets/config/verification\_config.json}) sets the acceptance score limit to \textbf{0.50} similarity (\texttt{accept\_if\_distance\_leq = 0.50}), reducing false rejections of genuine user captures while recording the calibrated threshold as metadata.
+On CEDAR validation writers, Equal Error Rate occurs at distance $0.2808$ (similarity $0.72$). For interactive mobile phone usability---including finger-drawn signatures on the on-screen drawing pad---the shipped app configuration (\path{mobile_app/assets/config/verification_config.json}) sets the acceptance score limit to \textbf{0.50} similarity (\texttt{accept\_if\_distance\_leq = 0.50}), reducing false rejections of genuine user captures while recording the calibrated threshold as metadata.
 
 % =========================================================================
 \section{Three-Reference Consistency Check and TFLite Export}
@@ -215,9 +224,10 @@ If $\max_i \bar{d}_i > \tau_{\text{cons}} = 0.4080$ (the 95th percentile on clea
   \caption{Three-reference enrollment consistency evaluation across 800 test sets per condition ($\tau_{\text{cons}} = 0.4080$).}
   \label{tab:consistency}
   \footnotesize
+  \setlength{\tabcolsep}{5pt}
   \begin{tabular}{@{}lcccc@{}}
     \toprule
-    \textbf{Reference Set Scenario} & \textbf{Sets} & \textbf{Warning Rate} & \textbf{Outlier Localized} & \textbf{Mean Pairwise Dist.} \\
+    \textbf{Reference Set Scenario} & \textbf{Sets} & \textbf{Warning Rate} & \textbf{Outlier Loc.} & \textbf{Mean Dist.} \\
     \midrule
     Clean 3-Reference Set (same writer) & 800 & 11.62\% & --- & 0.1843 \\
     1 Reference Replaced by Another Writer & 800 & 97.25\% & 98.25\% & 0.7035 \\
@@ -234,6 +244,7 @@ Three TFLite conversion modes were benchmarked against the Keras encoder on the 
   \caption{TensorFlow Lite export benchmark on sealed CEDAR test writers.}
   \label{tab:tflite}
   \footnotesize
+  \setlength{\tabcolsep}{5pt}
   \begin{tabular}{@{}lrrrrrr@{}}
     \toprule
     \textbf{TFLite Variant} & \textbf{Size (KB)} & \textbf{CPU Latency} & \textbf{Max $|\Delta|$ vs.\ Keras} & \textbf{Test EER} & \textbf{Test Acc.} & \textbf{Test F1} \\
@@ -254,7 +265,7 @@ Three TFLite conversion modes were benchmarked against the Keras encoder on the 
 
 % =========================================================================
 \section{Offline Android Mobile Application Architecture}
-The mobile application (\texttt{mobile\_app/}) separates UI and ephemeral session state in \textbf{Flutter (Dart + Riverpod)} from native image processing and neural inference in \textbf{Android Kotlin} communicating via a \texttt{MethodChannel} (\texttt{com.example.signature.signature\_verification/inference}), as illustrated in Figure~\ref{fig:arch}.
+The mobile application (\path{mobile_app/}) separates UI and ephemeral session state in \textbf{Flutter (Dart + Riverpod)} from native image processing and neural inference in \textbf{Android Kotlin} communicating via a \texttt{MethodChannel} (\path{com.example.signature.signature_verification/inference}), as illustrated in Figure~\ref{fig:arch}.
 
 \begin{figure}[htbp]
   \centering
@@ -326,7 +337,7 @@ Figure~\ref{fig:screens} shows the six primary application screens rendered dire
     \item \texttt{flutter analyze}: \textbf{0 warnings / 0 errors}.
     \item \texttt{flutter test}: \textbf{18/18 unit and widget tests passing} (normalization, aggregation, boundary acceptance at $0.50$, outlier localization, duplicate detection, state reset, and diagnostics).
     \item \textbf{On-device testing (Realme RMX2020, Android 10, arm64-v8a):} Zero crashes or exceptions across live sessions; warmed LiteRT encoding latency of \textbf{12.0--22.1~ms} and total end-to-end latency of \textbf{51--298~ms}.
-    \item \textbf{Release APK:} \texttt{signature-verification-final-arm64-release.apk} (\textbf{46.7~MB}, \texttt{arm64-v8a}). Debug and profile builds additionally include an Android-vs-Python parity runner and 50-run benchmark (excluded from release builds).
+    \item \textbf{Release APK:} \path{signature-verification-final-arm64-release.apk} (\textbf{46.7~MB}, \texttt{arm64-v8a}). Debug and profile builds additionally include an Android-vs-Python parity runner and 50-run benchmark (excluded from release builds).
   \end{itemize}
 \end{itemize}
 
@@ -334,7 +345,7 @@ Figure~\ref{fig:screens} shows the six primary application screens rendered dire
 \section{Limitations and Conclusion}
 Offline static signature verification lacks dynamic pen-pressure, velocity, and stroke-order timing captured by online digitizers. Consequently, performance can degrade under severe motion blur, heavy ruled-paper backgrounds, or large natural signature drift, and the app explicitly communicates its output as an \textbf{experimental decision-support indicator} rather than legal proof of identity or forgery.
 
-Overall, this project delivers a reproducible end-to-end pipeline---from multi-dataset metric learning in \texttt{Signature\_Verification\_Siamese\_v3.ipynb} to a tested, 100\% offline Android release application---beating both the v1 model and the HOG baseline on clean scans (17.94\% EER, 0.8981 AUC) while preserving strong accuracy on simulated phone photos (80.89\%).
+Overall, this project delivers a reproducible end-to-end pipeline---from multi-dataset metric learning in \path{Signature_Verification_Siamese_v3.ipynb} to a tested, 100\% offline Android release application---beating both the v1 model and the HOG baseline on clean scans (17.94\% EER, 0.8981 AUC) while preserving strong accuracy on simulated phone photos (80.89\%).
 
 % =========================================================================
 \begin{thebibliography}{9}
