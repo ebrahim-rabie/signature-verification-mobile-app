@@ -1,6 +1,0 @@
-{
-  "acceptThreshold": 1.02,
-  "rejectThreshold": 0.98,
-  "aggregation": "mean",
-  "note": "Calibrated on validation writers only."
-}

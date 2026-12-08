@@ -1,7 +1,0 @@
-method,variant,auc,trials
-MobileNetV2,max,0.475,16
-MobileNetV2,mean,0.45,16
-MobileNetV2,meanTemplate,0.45,16
-MobileNetV2,consistencyAware,0.45,16
-HOG,max,0.8333,16
-HOG,mean,0.8667,16

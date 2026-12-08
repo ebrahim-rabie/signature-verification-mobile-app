@@ -69,8 +69,8 @@ without a network connection:
 
 ```powershell
 & $adb logcat -c
-& $adb shell am force-stop com.example.signature.signature_verification
-& $adb shell monkey -p com.example.signature.signature_verification 1
+& $adb shell am force-stop com.signatureverify.offline
+& $adb shell monkey -p com.signatureverify.offline 1
 & $adb logcat -d -s SignaturePerf:I
 ```
 
