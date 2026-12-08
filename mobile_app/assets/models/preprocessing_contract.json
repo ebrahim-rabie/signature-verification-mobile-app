@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "source": "scripts/train_v3.py",
+  "version": 4,
+  "source": "scripts/train_v4.py",
   "input": {
     "height": 128,
     "width": 256,

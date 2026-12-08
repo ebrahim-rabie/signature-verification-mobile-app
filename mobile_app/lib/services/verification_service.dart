@@ -8,7 +8,7 @@ import '../core/constants/app_constants.dart';
 import '../models/signature_embedding.dart';
 import '../models/verification_result.dart';
 
-enum AggregationStrategy { min, mean, median }
+enum AggregationStrategy { min, mean, median, centroid }
 
 class VerificationConfig {
   final double distanceThreshold;
@@ -24,7 +24,7 @@ class VerificationConfig {
   factory VerificationConfig.defaults() => const VerificationConfig(
     distanceThreshold: AppConstants.defaultDistanceThreshold,
     consistencyThreshold: AppConstants.defaultConsistencyThreshold,
-    aggregation: AggregationStrategy.mean,
+    aggregation: AggregationStrategy.centroid,
   );
 }
 
@@ -47,7 +47,7 @@ final verificationConfigProvider = FutureProvider<VerificationConfig>((
           AppConstants.defaultConsistencyThreshold,
       aggregation: AggregationStrategy.values.firstWhere(
         (value) => value.name == aggregationName,
-        orElse: () => AggregationStrategy.mean,
+        orElse: () => AggregationStrategy.centroid,
       ),
     );
   } on Exception catch (error) {
@@ -93,21 +93,33 @@ class VerificationService {
     SignatureEmbedding query,
     List<SignatureEmbedding> references,
   ) {
-    final values = distances(query, references);
-    if (values.isEmpty) {
+    if (references.isEmpty) {
       throw ArgumentError('At least one reference embedding is required.');
     }
     switch (config.aggregation) {
       case AggregationStrategy.min:
+        final values = distances(query, references);
         return values.reduce((a, b) => a < b ? a : b);
       case AggregationStrategy.mean:
+        final values = distances(query, references);
         return values.reduce((a, b) => a + b) / values.length;
       case AggregationStrategy.median:
+        final values = distances(query, references);
         final sorted = List<double>.of(values)..sort();
         final middle = sorted.length ~/ 2;
         return sorted.length.isOdd
             ? sorted[middle]
             : (sorted[middle - 1] + sorted[middle]) / 2.0;
+      case AggregationStrategy.centroid:
+        final dim = references.first.values.length;
+        final sum = List<double>.filled(dim, 0.0);
+        for (final reference in references) {
+          for (var i = 0; i < dim; i++) {
+            sum[i] += reference.values[i];
+          }
+        }
+        final centroid = SignatureEmbedding.normalized(sum);
+        return 1.0 - query.dot(centroid);
     }
   }
 

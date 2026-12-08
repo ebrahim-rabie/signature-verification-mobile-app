@@ -90,6 +90,23 @@ void main() {
     );
   });
 
+  test('centroid distance aggregation matches L2-normalized reference mean', () {
+    final references = [
+      SignatureEmbedding(_axis(0)),
+      SignatureEmbedding(_axis(0)),
+      SignatureEmbedding(_axis(1)),
+    ];
+    // sum = (2, 1, 0, ...), norm = sqrt(5) -> centroid = (2/sqrt(5), 1/sqrt(5), ...)
+    final query = SignatureEmbedding(_axis(0));
+    final expectedDistance = 1.0 - (2.0 / 2.23606797749979);
+    expect(
+      _service(
+        aggregation: AggregationStrategy.centroid,
+      ).aggregateDistance(query, references),
+      closeTo(expectedDistance, 1e-6),
+    );
+  });
+
   test('consistency check identifies the reference unlike the other two', () {
     final service = _service(consistencyThreshold: 0.8);
     final references = [
