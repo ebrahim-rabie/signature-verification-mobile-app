@@ -1,0 +1,362 @@
+\documentclass[11pt,a4paper]{article}
+
+% --- Standard Overleaf / TeX Live Packages ---
+\usepackage[margin=22mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage[hidelinks,colorlinks=true,linkcolor=navy,citecolor=navy,urlcolor=navy]{hyperref}
+
+% --- Color Palette & Styling ---
+\definecolor{navy}{HTML}{1E3A5F}
+\definecolor{accent}{HTML}{1D4ED8}
+\definecolor{softbg}{HTML}{F1F5F9}
+\definecolor{muted}{HTML}{475569}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\textcolor{muted}{Offline Handwritten Signature Verification (v3)}}
+\rhead{\small\textcolor{muted}{Final Project Report}}
+\cfoot{\small\textcolor{muted}{Page \thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\setlist[itemize]{noitemsep, topsep=3pt}
+\setlist[enumerate]{noitemsep, topsep=3pt}
+
+% --- Metadata ---
+\title{%
+  \vspace{-1.2cm}
+  {\small\textcolor{accent}{\textbf{APPLIED AI \& MOBILE ENGINEERING --- FINAL PROJECT REPORT}}}\\[6pt]
+  \textbf{Offline Handwritten Signature Verification}\\
+  \large Writer-Independent Few-Shot Siamese Encoder (v3) Deployed 100\% Offline on Android via Flutter, OpenCV 4.13, and Google LiteRT
+}
+\author{Ebrahim Rabie}
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+% =========================================================================
+\begin{abstract}
+\noindent
+This report presents an end-to-end, fully offline few-shot handwritten signature verification system. A user enrolls any previously unseen writer on-device using only three reference signatures---captured via guided phone camera, imported from the gallery with interactive crop and rotation, or drawn directly on an on-screen signature pad---performs an automatic three-reference consistency check to flag outliers or degraded captures, and verifies subsequent query signatures locally with zero internet dependency. The core model (\textbf{v3}) is a writer-independent Siamese encoder built on \texttt{MobileNetV3Small} taking rectangular $128 \times 256 \times 1$ grayscale inputs and outputting $128$-dimensional $L_2$-normalized embeddings. Trained across 329 writers from three datasets (CEDAR, BHSig260, and ICDAR 2011) with online active batch-all triplet loss and phone-camera degradation simulation while keeping CEDAR's 11 validation and 8 test writers strictly sealed, \textbf{v3} achieves \textbf{17.94\% oracle EER}, \textbf{81.38\% accuracy}, \textbf{80.76\% F1}, and \textbf{0.8981 ROC-AUC} on clean scans (outperforming both the v1 model at 20.72\% EER and a $128 \times 256$ HOG baseline at 19.70\% EER), and \textbf{80.89\% accuracy} on simulated phone photos. Quantized to \texttt{float16} TensorFlow Lite (\textbf{1.95~MB}), the encoder runs locally on Android via Google LiteRT in \textbf{12--22~ms} on mid-range hardware (Realme RMX2020) with zero \texttt{INTERNET} permission and RAM-only session memory.
+\end{abstract}
+
+\noindent\textbf{Keywords:} Offline Signature Verification, Few-Shot Learning, Siamese Neural Networks, Metric Learning, MobileNetV3, TensorFlow Lite, Google LiteRT, OpenCV, Flutter, Android.
+
+% =========================================================================
+\section{Introduction and Problem Formulation}
+Handwritten signatures remain widely used for document authorization and identity verification. Automating \emph{offline} (static image) signature verification on consumer smartphones is challenging for three reasons: (i)~genuine signatures exhibit natural intra-writer variation in slant, stroke thickness, and spacing; (ii)~skilled forgeries closely imitate macro shape while differing in subtle local stroke fluency; and (iii)~real-world phone photos introduce shadows, uneven lighting, blur, perspective tilt, and JPEG artifacts not present in flatbed scans.
+
+To be practical and privacy-preserving on mobile devices, the system must satisfy four design requirements:
+\begin{enumerate}
+  \item \textbf{Writer-independent few-shot enrollment:} Verify any unseen writer from just $N = 3$ genuine reference signatures without per-user retraining.
+  \item \textbf{Reference quality guardrail:} Detect accidental wrong-writer or blurry enrollment captures before verification begins.
+  \item \textbf{Train/inference parity:} Share an identical OpenCV preprocessing pipeline between Python training and Android Kotlin inference.
+  \item \textbf{100\% offline privacy:} Run entirely on-device with no backend, no accounts, no \texttt{INTERNET} permission in release builds, and RAM-only ephemeral session storage.
+\end{enumerate}
+
+% =========================================================================
+\section{Iterative Engineering Evolution (v1 $\rightarrow$ v2 $\rightarrow$ v3)}
+Development proceeded iteratively using a strictly frozen CEDAR split (36 train / 11 validation / 8 test writers) so that every model upgrade was evaluated fairly on identical unseen writers. Table~\ref{tab:evolution} summarizes the progression from the handcrafted HOG baseline and initial v1 notebook to the shipped \textbf{v3} multi-dataset encoder.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Iterative model evolution evaluated on the sealed 8-writer CEDAR test split (50 random 3-reference draws per writer).}
+  \label{tab:evolution}
+  \footnotesize
+  \begin{tabular}{@{}llllcc@{}}
+    \toprule
+    \textbf{Iteration} & \textbf{Input} & \textbf{Training Data} & \textbf{Loss \& Augmentation} & \textbf{Test EER} & \textbf{Test AUC} \\
+    \midrule
+    HOG Baseline & $128 \times 256$ & None (handcrafted) & Cosine distance (\texttt{min} of 3) & 19.70\% & 0.8829 \\
+    v1 (Initial) & $128 \times 128$ & CEDAR (36 writers) & Static triplets, post-preproc aug & 20.72\% & 0.8819 \\
+    v2 (Photo-Aug) & $128 \times 128$ & CEDAR (36 writers) & Pre-preproc phone-photo sim & $\approx$19.5\% & $\approx$0.885 \\
+    \textbf{v3 (Shipped)} & \textbf{$128 \times 256$} & \textbf{CEDAR + BHSig260 + ICDAR} & \textbf{Balanced PK, active triplet, photo sim} & \textbf{17.94\%} & \textbf{0.8981} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Two architectural findings drove the major gain in \textbf{v3}: (1)~switching from a square $128 \times 128$ canvas to a rectangular $128 \times 256$ letterbox avoided compressing wide horizontal signatures, and (2)~expanding training from 36 writers to 329 multi-script writers prevented overfitting while keeping CEDAR validation and test splits completely untouched.
+
+% =========================================================================
+\section{Datasets, Disjoint Splits, and Shared Preprocessing}
+\subsection{Multi-Dataset Writer-Disjoint Splits}
+To eliminate writer leakage, all writers are partitioned with zero overlap between training, validation, and testing (Table~\ref{tab:datasets}). CEDAR's 11 validation and 8 test writers remain frozen in \texttt{datasets/splits/cedar\_writer\_splits.json}.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Strict writer-disjoint dataset splits used to train and evaluate v3.}
+  \label{tab:datasets}
+  \footnotesize
+  \begin{tabular}{@{}llrrrl@{}}
+    \toprule
+    \textbf{Dataset} & \textbf{Script / Style} & \textbf{Train Writers} & \textbf{Val Writers} & \textbf{Test Writers} & \textbf{Role in v3} \\
+    \midrule
+    CEDAR~\cite{kalera2004cedar} & English cursive & 36 & 11 (sealed) & 8 (sealed) & Primary benchmark \& calibration \\
+    BHSig260~\cite{pal2016bhsig260} & Bengali \& Hindi & 239 & 0 & 20 (held-out) & Cross-script stroke diversity \\
+    ICDAR 2011~\cite{liwicki2011icdar} & Dutch & 54 & 0 & 10 (held-out) & Cross-dataset generalization \\
+    \midrule
+    \textbf{Total} & \textbf{Multi-script} & \textbf{329} & \textbf{11} & \textbf{38} & \textbf{Strictly writer-disjoint} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Shared Python / Android OpenCV Preprocessing Contract}
+Both Python (\texttt{scripts/train\_v3.py}, \texttt{Signature\_Verification\_Siamese\_v3.ipynb}) and Android Kotlin (\texttt{Preprocessor.kt} using OpenCV~4.13) implement the exact same $128 \times 256$ preprocessing contract:
+\begin{enumerate}
+  \item \textbf{Resolution \& Blur Guard:} Decode grayscale; reject if $\min(H, W) < 48$ px (and on-device if Laplacian variance $< 8.0$); downscale via \texttt{INTER\_AREA} if $\max(H, W) > 1600$ px.
+  \item \textbf{Background Normalization:} Estimate paper illumination via $5 \times 5$ morphological dilation followed by median blur with odd kernel $k = \max(21, \lfloor \max(H, W) / 40 \rfloor)$, then compute normalized intensity $I_{\text{norm}} = \text{clip}(255 \cdot I / I_{\text{bg}}, 0, 255)$.
+  \item \textbf{Otsu Segmentation \& Denoising:} Threshold ink pixels ($I_{\text{norm}} \le T_{\text{Otsu}}$), filter out 8-connected components with area $< 12$ px, and reject empty captures whose ink ratio is $< 0.0004$.
+  \item \textbf{Stroke-Preserving Crop \& Letterbox:} Crop the ink bounding box with an $8\%$ margin, apply a $3 \times 3$ mask dilation to preserve original grayscale stroke shading against pure white ($255$), fit onto a $128 \times 256$ white canvas preserving aspect ratio (\texttt{INTER\_AREA}), and normalize to $[-1, 1]$ via $x / 127.5 - 1$.
+\end{enumerate}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/v3_preprocessing_pipeline.png}
+  \caption{Shared $128 \times 256$ OpenCV preprocessing stages on a clean CEDAR scan (top) versus a degraded simulated phone photo with uneven illumination, blur, sensor noise, and JPEG artifacts (bottom).}
+  \label{fig:preproc}
+\end{figure}
+
+% =========================================================================
+\section{Siamese Encoder Architecture, Loss Function, and Training}
+\subsection{Network Architecture}
+The encoder $f_\theta: [-1, 1]^{128 \times 256 \times 1} \rightarrow \mathbb{S}^{127}$ repeats the single grayscale channel to 3 channels and feeds an ImageNet-pretrained \texttt{MobileNetV3Small}~\cite{howard2019mobilenetv3} backbone with global average pooling ($\approx 1.01\text{M}$ parameters), followed by $\text{Dropout}(0.2)$, a linear projection $\text{Dense}(128)$, and $L_2$ unit normalization. Because all embeddings lie on the unit hypersphere ($\|u\|_2 = \|v\|_2 = 1$), cosine distance simplifies to:
+\begin{equation}
+  d(u, v) = 1 - u^\top v \in [0, 2], \qquad \text{similarity}(u, v) = 1 - d(u, v) = u^\top v.
+\end{equation}
+
+\subsection{Balanced PK Sampling and Online Active Batch-All Triplet Loss}
+Each mini-batch samples $P = 8$ distinct writers (40\% CEDAR, 35\% BHSig260, 25\% ICDAR 2011) with $K_g = 4$ genuine signatures and $K_f = 4$ skilled forgeries per writer (64 images/batch). With probability $0.50$, each image undergoes pre-preprocessing phone-photo degradation (directional shadow gradients, contrast shift, downscale/upscale blur, Gaussian noise, and JPEG compression) followed by affine jitter ($\pm 8^\circ$ rotation, $0.92\text{--}1.08\times$ scale, $\pm 5\%$ shift) and morphological stroke-width perturbations.
+
+Given all valid anchor-positive-negative triplets $(a, p, n)$ in a batch, the active batch-all triplet loss averages only over margin-violating triplets ($\alpha = 0.25$):
+\begin{equation}
+  \mathcal{L}_{\text{active}}(\mathcal{T}) = \frac{\sum_{(a,p,n)\in\mathcal{T}} \max\!\big(0,\; d(a,p) - d(a,n) + \alpha\big)}{\sum_{(a,p,n)\in\mathcal{T}} \mathbb{I}\!\big[d(a,p) - d(a,n) + \alpha > 0\big] + \epsilon},
+\end{equation}
+combining same-writer skilled forgeries ($\mathcal{T}_{\text{skilled}}$) and cross-writer random forgeries ($\mathcal{T}_{\text{random}}$):
+\begin{equation}
+  \mathcal{L} = 0.65\,\mathcal{L}_{\text{active}}(\mathcal{T}_{\text{skilled}}) + 0.35\,\mathcal{L}_{\text{active}}(\mathcal{T}_{\text{random}}).
+\end{equation}
+
+\subsection{Two-Stage Training Schedule}
+Training proceeds in two stages: (i)~\textbf{Stage 1} freezes the backbone for 5 epochs ($\text{Adam}, \text{lr}=10^{-3}$) to warm up the embedding head; (ii)~\textbf{Stage 2} unfreezes the last 60 weighted backbone layers while keeping all BatchNormalization layers frozen ($\text{lr}=2\times 10^{-4}$ with \texttt{ReduceLROnPlateau} and early stopping on combined clean + photo-sim CEDAR validation EER). As shown in Figure~\ref{fig:train}, the best validation checkpoint was selected at Epoch~2 (12.37\% combined validation EER).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/v3_training_curves.png}
+  \caption{Stage~2 fine-tuning active triplet loss (left) and CEDAR validation EER on clean scans vs.\ photo-simulated captures (right).}
+  \label{fig:train}
+\end{figure}
+
+% =========================================================================
+\section{Experimental Evaluation and Quantitative Results}
+Each test writer is evaluated across \textbf{50 random 3-reference enrollment draws} against all remaining genuine signatures and skilled forgeries. Validation writers selected \textbf{mean} cosine distance aggregation across the 3 references:
+\begin{equation}
+  D_{\text{mean}}(q, \{r_1, r_2, r_3\}) = \frac{1}{3}\sum_{i=1}^{3} d(q, r_i).
+\end{equation}
+
+Table~\ref{tab:results} reports full test metrics across clean CEDAR scans, simulated phone photos, and unseen cross-dataset splits (BHSig260 and ICDAR 2011), and Figure~\ref{fig:roc} displays the corresponding ROC curves and similarity score distributions.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Writer-independent 3-reference evaluation across all test splits (thresholds calibrated strictly on validation writers).}
+  \label{tab:results}
+  \scriptsize
+  \begin{tabular}{@{}lcrrrrrrrr@{}}
+    \toprule
+    \textbf{System / Test Condition} & \textbf{Agg.} & \textbf{Thr} & \textbf{Val EER} & \textbf{Test EER} & \textbf{FAR} & \textbf{FRR} & \textbf{Acc.} & \textbf{F1} & \textbf{AUC} \\
+    \midrule
+    HOG baseline ($128\times 256$) & min & 0.3636 & 20.30\% & 19.70\% & 4.59\% & 29.14\% & 83.95\% & 80.47\% & 0.8829 \\
+    \textbf{v3 $|$ CEDAR clean @ clean thr} & \textbf{mean} & \textbf{0.2781} & \textbf{12.33\%} & \textbf{17.94\%} & \textbf{20.66\%} & \textbf{16.29\%} & \textbf{81.38\%} & \textbf{80.76\%} & \textbf{0.8981} \\
+    v3 $|$ CEDAR photo-sim @ clean thr & mean & 0.2781 & --- & 19.41\% & 16.99\% & 21.54\% & 80.89\% & 79.30\% & 0.8853 \\
+    v3 $|$ CEDAR photo-sim @ own thr & mean & 0.2835 & 12.73\% & 19.41\% & 18.01\% & 20.57\% & 80.79\% & 79.42\% & 0.8853 \\
+    v3 $|$ CEDAR clean @ mixed thr & mean & 0.2808 & 12.59\% & 17.94\% & 21.25\% & 16.01\% & 81.19\% & 80.65\% & 0.8981 \\
+    \textbf{v3 $|$ CEDAR photo-sim @ mixed thr} & \textbf{mean} & \textbf{0.2808} & \textbf{12.59\%} & \textbf{19.41\%} & \textbf{17.50\%} & \textbf{20.94\%} & \textbf{80.89\%} & \textbf{79.43\%} & \textbf{0.8853} \\
+    v3 $|$ BHSig260 held-out @ clean thr & mean & 0.2781 & --- & 22.93\% & 43.53\% & 9.17\% & 70.62\% & 71.80\% & 0.8551 \\
+    v3 $|$ ICDAR 2011 held-out @ clean thr & mean & 0.2781 & --- & 22.41\% & 35.75\% & 12.11\% & 75.11\% & 76.44\% & 0.8603 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/v3_roc_and_distributions.png}
+  \caption{Writer-independent 3-reference ROC curves across all test splits (left) and CEDAR test cosine similarity distributions with both validation-calibrated ($0.72$) and app-configured ($0.50$) limits (right).}
+  \label{fig:roc}
+\end{figure}
+
+\paragraph{Calibrated vs.\ App-Configured Decision Threshold.}
+On CEDAR validation writers, Equal Error Rate occurs at distance $0.2808$ (similarity $0.72$). For interactive mobile phone usability---including finger-drawn signatures on the on-screen drawing pad---the shipped app configuration (\texttt{mobile\_app/assets/config/verification\_config.json}) sets the acceptance score limit to \textbf{0.50} similarity (\texttt{accept\_if\_distance\_leq = 0.50}), reducing false rejections of genuine user captures while recording the calibrated threshold as metadata.
+
+% =========================================================================
+\section{Three-Reference Consistency Check and TFLite Export}
+\subsection{Enrollment Consistency Guardrail}
+Before finalizing enrollment, the app computes each reference's mean cosine distance to the other two references:
+\begin{equation}
+  \bar{d}_i = \frac{1}{2}\sum_{j \neq i} d(r_i, r_j), \qquad i \in \{1, 2, 3\}.
+\end{equation}
+If $\max_i \bar{d}_i > \tau_{\text{cons}} = 0.4080$ (the 95th percentile on clean validation enrollment sets), the app warns the user and highlights $i^* = \arg\max_i \bar{d}_i$ for immediate re-capture. As shown in Table~\ref{tab:consistency}, across 800 test sets per condition, a wrong-writer reference is detected 97.25\% of the time (98.25\% outlier localization) and a severely degraded capture is detected 99.25\% of the time (97.25\% localization).
+
+\begin{table}[htbp]
+  \centering
+  \caption{Three-reference enrollment consistency evaluation across 800 test sets per condition ($\tau_{\text{cons}} = 0.4080$).}
+  \label{tab:consistency}
+  \footnotesize
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    \textbf{Reference Set Scenario} & \textbf{Sets} & \textbf{Warning Rate} & \textbf{Outlier Localized} & \textbf{Mean Pairwise Dist.} \\
+    \midrule
+    Clean 3-Reference Set (same writer) & 800 & 11.62\% & --- & 0.1843 \\
+    1 Reference Replaced by Another Writer & 800 & 97.25\% & 98.25\% & 0.7035 \\
+    1 Reference Severely Degraded (blur/crop/noise) & 800 & 99.25\% & 97.25\% & 0.5949 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{TensorFlow Lite Quantization Trade-Offs}
+Three TFLite conversion modes were benchmarked against the Keras encoder on the sealed CEDAR test split (Table~\ref{tab:tflite}, Figure~\ref{fig:cons_tfl}). \textbf{Float16} was selected for shipping: it halves model size from 3.93~MB to \textbf{1.95~MB}, maintains 2.44~ms desktop CPU latency, keeps maximum embedding drift below $0.006$, and preserves test accuracy within $0.07$ percentage points of float32.
+
+\begin{table}[htbp]
+  \centering
+  \caption{TensorFlow Lite export benchmark on sealed CEDAR test writers.}
+  \label{tab:tflite}
+  \footnotesize
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{TFLite Variant} & \textbf{Size (KB)} & \textbf{CPU Latency} & \textbf{Max $|\Delta|$ vs.\ Keras} & \textbf{Test EER} & \textbf{Test Acc.} & \textbf{Test F1} \\
+    \midrule
+    \texttt{float32} & 3930.2 & 2.35 ms & 0.00001 & 17.94\% & 81.38\% & 80.76\% \\
+    \textbf{\texttt{float16} (Shipped)} & \textbf{1999.3} & \textbf{2.44 ms} & \textbf{0.00580} & \textbf{18.02\%} & \textbf{81.32\%} & \textbf{80.68\%} \\
+    \texttt{dynamic\_int8} & 1154.5 & 14.89 ms & 0.09552 & 19.44\% & 79.89\% & 79.26\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/v3_consistency_and_tflite.png}
+  \caption{Three-reference consistency warning rates (left) and TFLite quantization size vs.\ oracle EER trade-off (right).}
+  \label{fig:cons_tfl}
+\end{figure}
+
+% =========================================================================
+\section{Offline Android Mobile Application Architecture}
+The mobile application (\texttt{mobile\_app/}) separates UI and ephemeral session state in \textbf{Flutter (Dart + Riverpod)} from native image processing and neural inference in \textbf{Android Kotlin} communicating via a \texttt{MethodChannel} (\texttt{com.example.signature.signature\_verification/inference}), as illustrated in Figure~\ref{fig:arch}.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.65cm,
+    box/.style={rectangle, rounded corners=5pt, draw=navy, fill=softbg, thick, text width=3.1cm, align=center, minimum height=1.65cm, font=\scriptsize},
+    arr/.style={-{Stealth[length=2.5mm]}, thick, color=accent}
+  ]
+    \node[box] (ui) {\textbf{1. Capture UI}\\Flutter + Riverpod\\Camera, Gallery Crop/Rotate, Signature Pad};
+    \node[box, right=of ui] (cv) {\textbf{2. Preprocess}\\Kotlin + OpenCV 4.13\\Blur guard, Shadow div, Otsu, $128\times 256$};
+    \node[box, right=of cv] (rt) {\textbf{3. Encode}\\Google LiteRT 1.4.2\\Float16 TFLite (1.95 MB)\\$\rightarrow$ 128D $L_2$ Vector};
+    \node[box, right=of rt] (ver) {\textbf{4. Decide}\\VerificationService\\3-Ref Outlier Check,\\Mean Cosine vs.\ 0.50};
+    \draw[arr] (ui) -- (cv);
+    \draw[arr] (cv) -- (rt);
+    \draw[arr] (rt) -- (ver);
+  \end{tikzpicture}
+  \caption{End-to-end 100\% offline on-device architecture of the Android signature verification application.}
+  \label{fig:arch}
+\end{figure}
+
+\subsection{User Interface and Core Workflows}
+Figure~\ref{fig:screens} shows the six primary application screens rendered directly from the Flutter application: home status with RAM-only recent checks, 3-reference enrollment, on-screen signature drawing pad, 3-reference consistency outlier review, and accepted/rejected verification results displaying both the $0.50$ similarity gauge and ``What the AI saw'' preprocessed preview.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[b]{0.31\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/01_home_screen.png}
+    \caption{Home \& Session History}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.31\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/02_enrollment_screen.png}
+    \caption{Reference Enrollment}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.31\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/03_signature_pad_screen.png}
+    \caption{On-Screen Signature Pad}
+  \end{subfigure}
+
+  \vspace{8pt}
+
+  \begin{subfigure}[b]{0.31\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/04_reference_review_screen.png}
+    \caption{3-Ref Consistency Review}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.31\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/05_result_accepted.png}
+    \caption{Verification --- Accepted}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.31\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/06_result_rejected.png}
+    \caption{Verification --- Rejected}
+  \end{subfigure}
+  \caption{Flutter Android application screens showing enrollment, on-screen drawing, outlier detection, and verification results.}
+  \label{fig:screens}
+\end{figure}
+
+\subsection{Privacy, Offline Guarantee, and Software Verification}
+\begin{itemize}
+  \item \textbf{Zero Network Dependency:} \texttt{AndroidManifest.xml} requests only \texttt{CAMERA} (no \texttt{INTERNET} permission in release builds), and \texttt{pubspec.yaml} includes zero HTTP/cloud SDK dependencies. The app operates identically in Airplane Mode.
+  \item \textbf{Ephemeral RAM-Only State:} Reference embeddings and verification history live exclusively in Riverpod memory and clear on reset or app termination. Temporary capture photos are deleted immediately after encoding, overwrite, or screen disposal.
+  \item \textbf{Automated \& Physical Device Verification:}
+  \begin{itemize}
+    \item \texttt{flutter analyze}: \textbf{0 warnings / 0 errors}.
+    \item \texttt{flutter test}: \textbf{18/18 unit and widget tests passing} (normalization, aggregation, boundary acceptance at $0.50$, outlier localization, duplicate detection, state reset, and diagnostics).
+    \item \textbf{On-device testing (Realme RMX2020, Android 10, arm64-v8a):} Zero crashes or exceptions across live sessions; warmed LiteRT encoding latency of \textbf{12.0--22.1~ms} and total end-to-end latency of \textbf{51--298~ms}.
+    \item \textbf{Release APK:} \texttt{signature-verification-final-arm64-release.apk} (\textbf{46.7~MB}, \texttt{arm64-v8a}). Debug and profile builds additionally include an Android-vs-Python parity runner and 50-run benchmark (excluded from release builds).
+  \end{itemize}
+\end{itemize}
+
+% =========================================================================
+\section{Limitations and Conclusion}
+Offline static signature verification lacks dynamic pen-pressure, velocity, and stroke-order timing captured by online digitizers. Consequently, performance can degrade under severe motion blur, heavy ruled-paper backgrounds, or large natural signature drift, and the app explicitly communicates its output as an \textbf{experimental decision-support indicator} rather than legal proof of identity or forgery.
+
+Overall, this project delivers a reproducible end-to-end pipeline---from multi-dataset metric learning in \texttt{Signature\_Verification\_Siamese\_v3.ipynb} to a tested, 100\% offline Android release application---beating both the v1 model and the HOG baseline on clean scans (17.94\% EER, 0.8981 AUC) while preserving strong accuracy on simulated phone photos (80.89\%).
+
+% =========================================================================
+\begin{thebibliography}{9}
+
+\bibitem{bromley1993siamese}
+J.~Bromley, I.~Guyon, Y.~LeCun, E.~S{\"a}ckinger, and R.~Shah, ``Signature verification using a `Siamese' time delay neural network,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, vol.~6, 1993.
+
+\bibitem{schroff2015facenet}
+F.~Schroff, D.~Kalenichenko, and J.~Philbin, ``FaceNet: A unified embedding for face recognition and clustering,'' in \emph{Proc.\ IEEE CVPR}, pp.~815--823, 2015.
+
+\bibitem{howard2019mobilenetv3}
+A.~Howard \emph{et al.}, ``Searching for MobileNetV3,'' in \emph{Proc.\ IEEE/CVF ICCV}, pp.~1314--1324, 2019.
+
+\bibitem{kalera2004cedar}
+M.~K. Kalera, S.~Srihari, and A.~Xu, ``Offline signature verification and identification using distance statistics,'' \emph{International Journal of Pattern Recognition and Artificial Intelligence}, vol.~18, no.~7, pp.~1339--1360, 2004.
+
+\bibitem{pal2016bhsig260}
+S.~Pal, A.~Alaye, U.~Pal, and M.~Blumenstein, ``Performance of an off-line signature verification method based on texture features on a large Indic-script signature dataset,'' in \emph{Proc.\ 12th IAPR Workshop on Document Analysis Systems (DAS)}, pp.~72--77, 2016.
+
+\bibitem{liwicki2011icdar}
+M.~Liwicki \emph{et al.}, ``Signature verification competition for online and offline skilled forgeries (SigComp2011),'' in \emph{Proc.\ ICDAR}, pp.~1480--1484, 2011.
+
+\end{thebibliography}
+
+\end{document}
