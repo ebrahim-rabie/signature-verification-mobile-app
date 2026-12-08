@@ -1,49 +1,55 @@
-# Offline Handwritten Signature Verification
+# Offline Handwritten Signature Verification (v3)
 
-Academic / applied AI project for few-shot handwritten signature verification. The notebook trains a writer-independent TensorFlow/Keras Siamese encoder and exports a TFLite model for the Flutter Android app. Flutter owns the screens and enrollment flow; a native Android method channel runs LiteRT inference and OpenCV preprocessing locally.
+Academic / applied AI project for few-shot handwritten signature verification. A writer-independent TensorFlow/Keras Siamese encoder (`MobileNetV3Small`, `128×256` grayscale) is trained on multiple signature datasets and exported to TensorFlow Lite (`float16`) for an offline Flutter Android app. Flutter owns the UI, enrollment flow, crop/rotation editor, and on-screen drawing pad; a native Android Kotlin method channel runs Google LiteRT inference and OpenCV preprocessing locally.
 
 ## Repository layout
 
-```
+```text
 .
-├── Signature_Verification_Siamese.ipynb # signature verification notebook
-├── requirements.txt
-├── datasets/                            # raw/processed/splits (not committed)
-├── outputs/                             # figures, checkpoints, evaluation, export
-├── documentation/                       # architecture, diagrams, experiments, report
-└── mobile_app/                          # Flutter Android application
+├── Signature_Verification_Siamese_v3.ipynb  # Runnable & executed v3 notebook (model + app verification)
+├── requirements.txt                         # Python 3.13 dependencies
+├── scripts/
+│   ├── train_v3.py                          # Standalone v3 training, evaluation, and TFLite export script
+│   └── prepare_debug_parity.py              # Generates debug/profile OpenCV parity stage fixtures
+├── deliverables/
+│   ├── Signature_Verification_Siamese_v3.ipynb
+│   ├── Signature_Verification_Final_Report.pdf
+│   └── signature-verification-final-arm64-release.apk
+├── documentation/final_report/
+│   └── Signature_Verification_Final_Report.pdf
+├── datasets/                                # Raw/splits (not committed; CEDAR, BHSig260, ICDAR 2011)
+├── outputs/                                 # Active v3 checkpoint, evaluation metrics, figures, and TFLite exports
+└── mobile_app/                              # Flutter + Android Kotlin application
 ```
 
 ## Setup
 
-### Python
+### Python (Notebook & Training)
 
 Use a Python 3.13 environment:
 
-```
+```powershell
 python -m pip install -r requirements.txt
 ```
 
-Use only the Kaggle dataset [`shreelakshmigp/cedardataset`](https://www.kaggle.com/datasets/shreelakshmigp/cedardataset). The notebook downloads and extracts it under `datasets/raw/CEDAR` when the folder is empty. Install the requirements and authenticate with the Kaggle CLI if prompted. You can also set `SIG_DATASET_PATH` to an already-extracted copy. The notebook does not substitute another dataset.
+Open and run [`Signature_Verification_Siamese_v3.ipynb`](Signature_Verification_Siamese_v3.ipynb) in Jupyter. By default (`TRAIN_FROM_SCRATCH = False`), it loads the trained v3 checkpoint (`outputs/runs/v3/checkpoints/encoder_v3.keras`) and executes full evaluation, plotting, 3-reference consistency checks, TFLite benchmarks, and mobile app asset/parity verification. Set `TRAIN_FROM_SCRATCH = True` (or run `python scripts/train_v3.py`) to retrain from scratch on CEDAR + BHSig260 + ICDAR 2011.
 
-Run `Signature_Verification_Siamese.ipynb` top to bottom in Jupyter. It evaluates writer-independent splits, validation-calibrated decision thresholds, and the three-reference consistency warning, then writes TensorFlow Lite and preprocessing parity artifacts to `outputs/`.
+### Flutter (Android App)
 
-### Flutter
-
-```
+```powershell
 cd mobile_app
 flutter pub get
 flutter analyze
 flutter test
-flutter build apk --debug
+flutter build apk --release --split-per-abi
 ```
-
-Android SDK is expected at `C:\Android\Sdk` (or configured via `flutter config --android-sdk`).
 
 ## Privacy and offline behavior
 
-The app has no login, account, database, backend, or network dependency. The Android manifest does not request `INTERNET`. Reference embeddings live only in RAM for the current session and are cleared on reset or app restart. No signature images or embeddings are written to persistent storage.
+The app has no login, account, database, backend, or network dependency. The release Android manifest does not request `INTERNET`. Reference embeddings and session history live only in RAM and clear on reset or app close. Temporary capture images are deleted after processing.
 
-## Status
+## Model & App Summary
 
-The app now loads the selected CEDAR-trained TFLite model, applies its validation threshold and reference consistency threshold, and preprocesses images to the notebook's 128x128 grayscale input contract. The selected model's held-out FAR is about 19.8%, and the test split contains eight independent writers. Treat decisions as experimental support, not proof of identity.
+- **Model (`v3`):** `128×256×1` grayscale float16 TFLite encoder (`1.95 MB`), trained on 329 writers (CEDAR + BHSig260 + ICDAR 2011), keeping CEDAR's 11 validation and 8 test writers strictly sealed.
+- **Sealed CEDAR test metrics:** **17.94% oracle EER** (down from 20.72% in v1 and beating the 19.70% HOG baseline), **81.38% accuracy**, **80.76% F1**, and **0.8981 AUC** (**80.89% accuracy** on simulated phone photos).
+- **App acceptance score:** Configured in `mobile_app/assets/config/verification_config.json` to accept at **0.50** cosine similarity (`distance <= 0.50`), with 3-reference consistency outlier detection (`0.4080` threshold). Treat decisions as experimental support, not legal proof of identity.
