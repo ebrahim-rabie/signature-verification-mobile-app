@@ -12,7 +12,13 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
+import org.json.JSONObject
 import org.opencv.android.OpenCVLoader
+import org.opencv.core.Core
+import org.opencv.core.Mat
+import org.opencv.core.MatOfByte
+import org.opencv.imgcodecs.Imgcodecs
+import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -138,6 +144,10 @@ class MainActivity : FlutterActivity() {
             }
 
             "runParity" -> {
+                if (BuildConfig.BUILD_TYPE != "debug" && BuildConfig.BUILD_TYPE != "profile") {
+                    result.notImplemented()
+                    return
+                }
                 val engine = inference
                 if (engine == null) {
                     result.error("MODEL_NOT_LOADED", "Initialize the model first.", null)
@@ -175,7 +185,7 @@ class MainActivity : FlutterActivity() {
             ?: throw IllegalArgumentException("Image could not be decoded.")
         val preprocessStart = SystemClock.elapsedRealtimeNanos()
         val processed = try {
-            Preprocessor.preprocess(bitmap)
+            Preprocessor.preprocess(bitmap, includePreviewPng = logTimings)
         } finally {
             bitmap.recycle()
         }
@@ -202,6 +212,7 @@ class MainActivity : FlutterActivity() {
         }
         return mapOf(
             "embedding" to embedding.toList(),
+            "previewPng" to processed.previewPng,
             "qualityError" to null,
             "preprocess_ms" to preprocessMs,
             "inference_ms" to inferenceMs,
@@ -210,15 +221,32 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun runParity(engine: LiteRtInference): Map<String, Any> {
+        val outputDirectory = File(getExternalFilesDir(null) ?: filesDir, "phase3_parity")
+        val appImagesDirectory = File(outputDirectory, "app").apply { mkdirs() }
+        val pythonImagesDirectory = File(outputDirectory, "python").apply { mkdirs() }
         val manifest = JSONArray(readAsset("phase3_parity/parity_expected.json").toString(Charsets.UTF_8))
+        val stageManifest = JSONObject(
+            readAsset("phase3_parity/python_stages.json").toString(Charsets.UTF_8),
+        )
         val samples = mutableListOf<Map<String, Any>>()
+        val stageNames = listOf(
+            "gray",
+            "background_normalized",
+            "otsu_mask",
+            "after_component_filter",
+            "crop",
+            "resized",
+            "preprocessed",
+        )
         for (index in 0 until manifest.length()) {
             val item = manifest.getJSONObject(index)
             val fileName = item.getString("file")
+            val stageItem = stageManifest.getJSONObject(fileName)
+            val stem = fileName.removeSuffix("_original.png")
             val bitmap = assets.open("phase3_parity/$fileName").use(BitmapFactory::decodeStream)
                 ?: throw IllegalArgumentException("Could not decode parity sample $fileName.")
             val processed = try {
-                Preprocessor.preprocess(bitmap)
+                Preprocessor.preprocess(bitmap, captureDebugStages = true)
             } finally {
                 bitmap.recycle()
             }
@@ -245,16 +273,117 @@ class MainActivity : FlutterActivity() {
                 expectedNorm += expected * expected
             }
             val cosine = dot / (sqrt(actualNorm) * sqrt(expectedNorm))
+
+            val appFinalFile = File(appImagesDirectory, "${stem}_preprocessed.png")
+            val pythonFinalFile = File(pythonImagesDirectory, "${stem}_preprocessed.png")
+            val appFinalPng = processed.debugPngs.getValue("preprocessed")
+            val pythonFinalPng = readAsset(
+                "phase3_parity/${stageItem.getString("preprocessed_png")}",
+            )
+            appFinalFile.writeBytes(appFinalPng)
+            pythonFinalFile.writeBytes(pythonFinalPng)
+
+            val pythonStageFiles = stageItem.getJSONObject("stages")
+            val stageDifferences = linkedMapOf<String, Map<String, Any>>()
+            var firstDifferentStage: String? = null
+            for (stageName in stageNames) {
+                val appPng = processed.debugPngs[stageName]
+                    ?: throw IllegalStateException("Missing Android parity stage $stageName.")
+                val pythonPng = if (stageName == "preprocessed") {
+                    pythonFinalPng
+                } else {
+                    readAsset("phase3_parity/${pythonStageFiles.getString(stageName)}")
+                }
+                val appStageFile = if (stageName == "preprocessed") {
+                    appFinalFile
+                } else {
+                    File(appImagesDirectory, "${stem}_$stageName.png")
+                }
+                val pythonStageFile = if (stageName == "preprocessed") {
+                    pythonFinalFile
+                } else {
+                    File(pythonImagesDirectory, "${stem}_$stageName.png")
+                }
+                appStageFile.writeBytes(appPng)
+                pythonStageFile.writeBytes(pythonPng)
+                val difference = comparePngs(appPng, pythonPng)
+                stageDifferences[stageName] = difference
+                val changedPixels = difference["different_pixels"] as Int
+                val sameShape = difference["same_shape"] as Boolean
+                if (firstDifferentStage == null && (!sameShape || changedPixels > 0)) {
+                    firstDifferentStage = stageName
+                }
+            }
+
             samples += mapOf(
                 "file" to fileName,
                 "max_abs_difference" to maxAbs,
                 "mean_abs_difference" to absTotal / actual.size,
                 "cosine_similarity" to cosine,
+                "cosine_distance" to (1.0 - cosine),
+                "pixel_difference" to stageDifferences.getValue("preprocessed"),
+                "first_different_stage" to (firstDifferentStage ?: "none"),
+                "stage_differences" to stageDifferences,
+                "app_preprocessed_png" to appFinalFile.absolutePath,
+                "python_preprocessed_png" to pythonFinalFile.absolutePath,
             )
         }
         val maximumDifference = samples.maxOf { it["max_abs_difference"] as Double }
-        Log.i(PERF_TAG, "parity samples=${samples.size} max_abs_difference=$maximumDifference")
-        return mapOf("samples" to samples, "max_abs_difference" to maximumDifference)
+        val jsonFile = File(outputDirectory, "android_parity.json")
+        val report = mapOf(
+            "samples" to samples,
+            "max_abs_difference" to maximumDifference,
+            "output_directory" to outputDirectory.absolutePath,
+            "json_path" to jsonFile.absolutePath,
+        )
+        jsonFile.writeText(JSONObject(report).toString(2))
+        Log.i(
+            PERF_TAG,
+            "parity samples=${samples.size} max_abs_difference=$maximumDifference " +
+                "json=${jsonFile.absolutePath}",
+        )
+        return report
+    }
+
+    private fun comparePngs(actualPng: ByteArray, expectedPng: ByteArray): Map<String, Any> {
+        val actualBytes = MatOfByte().apply { fromArray(*actualPng) }
+        val expectedBytes = MatOfByte().apply { fromArray(*expectedPng) }
+        val actual = Imgcodecs.imdecode(actualBytes, Imgcodecs.IMREAD_GRAYSCALE)
+        val expected = Imgcodecs.imdecode(expectedBytes, Imgcodecs.IMREAD_GRAYSCALE)
+        val difference = Mat()
+        try {
+            check(!actual.empty() && !expected.empty()) { "Could not decode a parity PNG." }
+            val sameShape = actual.rows() == expected.rows() && actual.cols() == expected.cols()
+            if (!sameShape) {
+                return mapOf(
+                    "same_shape" to false,
+                    "actual_width" to actual.cols(),
+                    "actual_height" to actual.rows(),
+                    "expected_width" to expected.cols(),
+                    "expected_height" to expected.rows(),
+                    "max_abs_difference" to -1.0,
+                    "mean_abs_difference" to -1.0,
+                    "different_pixels" to -1,
+                    "pixel_count" to 0,
+                )
+            }
+            Core.absdiff(actual, expected, difference)
+            return mapOf(
+                "same_shape" to true,
+                "width" to actual.cols(),
+                "height" to actual.rows(),
+                "max_abs_difference" to Core.minMaxLoc(difference).maxVal,
+                "mean_abs_difference" to Core.mean(difference).`val`[0],
+                "different_pixels" to Core.countNonZero(difference),
+                "pixel_count" to actual.total().toInt(),
+            )
+        } finally {
+            actualBytes.release()
+            expectedBytes.release()
+            actual.release()
+            expected.release()
+            difference.release()
+        }
     }
 
     private fun memoryStats(): Map<String, Int> {

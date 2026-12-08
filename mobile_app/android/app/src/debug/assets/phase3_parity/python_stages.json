@@ -1,0 +1,62 @@
+{
+  "forgeries_18_1_original.png": {
+    "preprocessed_png": "python_stages/forgeries_18_1_preprocessed.png",
+    "stages": {
+      "gray": "python_stages/forgeries_18_1_gray.png",
+      "background_normalized": "python_stages/forgeries_18_1_background_normalized.png",
+      "otsu_mask": "python_stages/forgeries_18_1_otsu_mask.png",
+      "after_component_filter": "python_stages/forgeries_18_1_after_component_filter.png",
+      "crop": "python_stages/forgeries_18_1_crop.png",
+      "resized": "python_stages/forgeries_18_1_resized.png",
+      "preprocessed": "python_stages/forgeries_18_1_preprocessed.png"
+    }
+  },
+  "forgeries_28_13_original.png": {
+    "preprocessed_png": "python_stages/forgeries_28_13_preprocessed.png",
+    "stages": {
+      "gray": "python_stages/forgeries_28_13_gray.png",
+      "background_normalized": "python_stages/forgeries_28_13_background_normalized.png",
+      "otsu_mask": "python_stages/forgeries_28_13_otsu_mask.png",
+      "after_component_filter": "python_stages/forgeries_28_13_after_component_filter.png",
+      "crop": "python_stages/forgeries_28_13_crop.png",
+      "resized": "python_stages/forgeries_28_13_resized.png",
+      "preprocessed": "python_stages/forgeries_28_13_preprocessed.png"
+    }
+  },
+  "forgeries_51_17_original.png": {
+    "preprocessed_png": "python_stages/forgeries_51_17_preprocessed.png",
+    "stages": {
+      "gray": "python_stages/forgeries_51_17_gray.png",
+      "background_normalized": "python_stages/forgeries_51_17_background_normalized.png",
+      "otsu_mask": "python_stages/forgeries_51_17_otsu_mask.png",
+      "after_component_filter": "python_stages/forgeries_51_17_after_component_filter.png",
+      "crop": "python_stages/forgeries_51_17_crop.png",
+      "resized": "python_stages/forgeries_51_17_resized.png",
+      "preprocessed": "python_stages/forgeries_51_17_preprocessed.png"
+    }
+  },
+  "original_19_20_original.png": {
+    "preprocessed_png": "python_stages/original_19_20_preprocessed.png",
+    "stages": {
+      "gray": "python_stages/original_19_20_gray.png",
+      "background_normalized": "python_stages/original_19_20_background_normalized.png",
+      "otsu_mask": "python_stages/original_19_20_otsu_mask.png",
+      "after_component_filter": "python_stages/original_19_20_after_component_filter.png",
+      "crop": "python_stages/original_19_20_crop.png",
+      "resized": "python_stages/original_19_20_resized.png",
+      "preprocessed": "python_stages/original_19_20_preprocessed.png"
+    }
+  },
+  "original_29_24_original.png": {
+    "preprocessed_png": "python_stages/original_29_24_preprocessed.png",
+    "stages": {
+      "gray": "python_stages/original_29_24_gray.png",
+      "background_normalized": "python_stages/original_29_24_background_normalized.png",
+      "otsu_mask": "python_stages/original_29_24_otsu_mask.png",
+      "after_component_filter": "python_stages/original_29_24_after_component_filter.png",
+      "crop": "python_stages/original_29_24_crop.png",
+      "resized": "python_stages/original_29_24_resized.png",
+      "preprocessed": "python_stages/original_29_24_preprocessed.png"
+    }
+  }
+}

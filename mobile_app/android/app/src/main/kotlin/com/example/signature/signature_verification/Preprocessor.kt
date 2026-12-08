@@ -6,16 +6,19 @@ import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDouble
+import org.opencv.core.MatOfByte
 import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.core.Size
+import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 object Preprocessor {
-    const val INPUT_SIZE = 128
+    const val INPUT_HEIGHT = 128
+    const val INPUT_WIDTH = 256
     private const val MAX_SIDE = 1600
     private const val MIN_SIDE = 48
     private const val CROP_MARGIN = 0.08
@@ -23,14 +26,24 @@ object Preprocessor {
     private const val MIN_INK_RATIO = 0.0004
     private const val MIN_LAPLACIAN_VARIANCE = 8.0
 
-    data class Result(val tensor: FloatArray?, val qualityError: String?)
+    data class Result(
+        val tensor: FloatArray?,
+        val qualityError: String?,
+        val debugPngs: Map<String, ByteArray> = emptyMap(),
+        val previewPng: ByteArray? = null,
+    )
 
-    fun preprocess(bitmap: Bitmap): Result {
+    fun preprocess(
+        bitmap: Bitmap,
+        captureDebugStages: Boolean = false,
+        includePreviewPng: Boolean = false,
+    ): Result {
         if (bitmap.width < MIN_SIDE || bitmap.height < MIN_SIDE) {
             return Result(null, "Image resolution is too low. Please recapture.")
         }
 
         val allocated = mutableListOf<Mat>()
+        val debugPngs = linkedMapOf<String, ByteArray>()
         fun mat(): Mat = Mat().also(allocated::add)
 
         try {
@@ -38,6 +51,7 @@ object Preprocessor {
             Utils.bitmapToMat(bitmap, rgba)
             val gray = mat()
             Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+            capture(debugPngs, "gray", gray, captureDebugStages)
 
             var workingGray = gray
             val longestSide = max(gray.cols(), gray.rows())
@@ -82,6 +96,7 @@ object Preprocessor {
             Imgproc.medianBlur(background, normalizedBackground, blurKernel)
             val normalized = mat()
             Core.divide(workingGray, normalizedBackground, normalized, 255.0, CvType.CV_8U)
+            capture(debugPngs, "background_normalized", normalized, captureDebugStages)
 
             val binary = mat()
             val threshold = Imgproc.threshold(
@@ -92,7 +107,8 @@ object Preprocessor {
                 Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU,
             )
             val ink = mat()
-            Core.compare(normalized, Scalar(threshold), ink, Core.CMP_LT)
+            Core.compare(normalized, Scalar(threshold), ink, Core.CMP_LE)
+            capture(debugPngs, "otsu_mask", ink, captureDebugStages)
 
             val labels = mat()
             val stats = mat()
@@ -127,6 +143,7 @@ object Preprocessor {
                 right = max(right, x + width - 1)
                 bottom = max(bottom, y + height - 1)
             }
+            capture(debugPngs, "after_component_filter", keptInk, captureDebugStages)
 
             val inkCount = Core.countNonZero(keptInk)
             if (inkCount < MIN_INK_RATIO * keptInk.total()) {
@@ -150,17 +167,21 @@ object Preprocessor {
             val expandedCrop = expandedInk.submat(cropRect).also(allocated::add)
             val normalizedCrop = normalized.submat(cropRect).also(allocated::add)
             val darkPixels = mat()
-            Core.compare(normalizedCrop, Scalar(threshold), darkPixels, Core.CMP_LT)
+            Core.compare(normalizedCrop, Scalar(threshold), darkPixels, Core.CMP_LE)
             val finalMask = mat()
             Core.bitwise_and(expandedCrop, darkPixels, finalMask)
             val whitenedCrop = mat()
             whitenedCrop.create(cropRect.height, cropRect.width, CvType.CV_8UC1)
             whitenedCrop.setTo(Scalar(255.0))
             normalizedCrop.copyTo(whitenedCrop, finalMask)
+            capture(debugPngs, "crop", whitenedCrop, captureDebugStages)
 
-            val scale = INPUT_SIZE.toDouble() / max(whitenedCrop.cols(), whitenedCrop.rows())
-            val resizedWidth = max(1, (whitenedCrop.cols() * scale).roundToInt())
-            val resizedHeight = max(1, (whitenedCrop.rows() * scale).roundToInt())
+            val scale = min(
+                INPUT_WIDTH.toDouble() / whitenedCrop.cols(),
+                INPUT_HEIGHT.toDouble() / whitenedCrop.rows(),
+            )
+            val resizedWidth = max(1, min(INPUT_WIDTH, (whitenedCrop.cols() * scale).roundToInt()))
+            val resizedHeight = max(1, min(INPUT_HEIGHT, (whitenedCrop.rows() * scale).roundToInt()))
             val resized = mat()
             Imgproc.resize(
                 whitenedCrop,
@@ -170,22 +191,29 @@ object Preprocessor {
                 0.0,
                 Imgproc.INTER_AREA,
             )
+            capture(debugPngs, "resized", resized, captureDebugStages)
             val canvas = mat()
-            canvas.create(INPUT_SIZE, INPUT_SIZE, CvType.CV_8UC1)
+            canvas.create(INPUT_HEIGHT, INPUT_WIDTH, CvType.CV_8UC1)
             canvas.setTo(Scalar(255.0))
-            val xOffset = (INPUT_SIZE - resizedWidth) / 2
-            val yOffset = (INPUT_SIZE - resizedHeight) / 2
+            val xOffset = (INPUT_WIDTH - resizedWidth) / 2
+            val yOffset = (INPUT_HEIGHT - resizedHeight) / 2
             val canvasRegion = canvas.submat(
                 Rect(xOffset, yOffset, resizedWidth, resizedHeight),
             ).also(allocated::add)
             resized.copyTo(canvasRegion)
 
-            val pixels = ByteArray(INPUT_SIZE * INPUT_SIZE)
+            val pixels = ByteArray(INPUT_HEIGHT * INPUT_WIDTH)
             canvas.get(0, 0, pixels)
             val tensor = FloatArray(pixels.size) { index ->
                 ((pixels[index].toInt() and 0xFF) / 127.5f) - 1.0f
             }
-            return Result(tensor, null)
+            capture(debugPngs, "preprocessed", canvas, captureDebugStages)
+            val previewPng = if (includePreviewPng) {
+                debugPngs["preprocessed"] ?: encodePng(canvas)
+            } else {
+                null
+            }
+            return Result(tensor, null, debugPngs, previewPng)
         } catch (error: Exception) {
             return Result(
                 null,
@@ -193,6 +221,33 @@ object Preprocessor {
             )
         } finally {
             allocated.asReversed().forEach { it.release() }
+        }
+    }
+
+    private fun encodePng(image: Mat): ByteArray? {
+        val encoded = MatOfByte()
+        return try {
+            if (Imgcodecs.imencode(".png", image, encoded)) encoded.toArray() else null
+        } finally {
+            encoded.release()
+        }
+    }
+
+    private fun capture(
+        destination: MutableMap<String, ByteArray>,
+        name: String,
+        image: Mat,
+        enabled: Boolean,
+    ) {
+        if (!enabled) return
+        val encoded = MatOfByte()
+        try {
+            check(Imgcodecs.imencode(".png", image, encoded)) {
+                "Could not encode parity stage $name."
+            }
+            destination[name] = encoded.toArray()
+        } finally {
+            encoded.release()
         }
     }
 }

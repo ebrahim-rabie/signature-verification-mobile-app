@@ -20,7 +20,7 @@ class LiteRtInference(modelBytes: ByteArray) : AutoCloseable {
 
     init {
         val inputShape = interpreter.getInputTensor(0).shape()
-        val expectedInput = intArrayOf(1, Preprocessor.INPUT_SIZE, Preprocessor.INPUT_SIZE, 1)
+        val expectedInput = intArrayOf(1, Preprocessor.INPUT_HEIGHT, Preprocessor.INPUT_WIDTH, 1)
         check(inputShape.contentEquals(expectedInput)) {
             "Unexpected TFLite input shape: ${inputShape.contentToString()}"
         }
@@ -31,7 +31,7 @@ class LiteRtInference(modelBytes: ByteArray) : AutoCloseable {
     }
 
     fun infer(inputValues: FloatArray): FloatArray {
-        val expectedLength = Preprocessor.INPUT_SIZE * Preprocessor.INPUT_SIZE
+        val expectedLength = Preprocessor.INPUT_HEIGHT * Preprocessor.INPUT_WIDTH
         require(inputValues.size == expectedLength) {
             "Expected $expectedLength input values, received ${inputValues.size}."
         }
