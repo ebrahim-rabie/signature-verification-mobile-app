@@ -11,5 +11,5 @@ class AppConstants {
       'com.example.signature.signature_verification/inference';
 
   static const double defaultDistanceThreshold = 0.5;
-  static const double defaultConsistencyThreshold = 0.4938831269741056;
+  static const double defaultConsistencyThreshold = 0.4079968631267547;
 }

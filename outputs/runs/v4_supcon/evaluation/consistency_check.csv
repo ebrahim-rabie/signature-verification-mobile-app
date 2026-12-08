@@ -1,4 +1,0 @@
-reference set,warning rate,outlier correctly identified,mean consistency score (mean pairwise dist),sets
-clean,0.13875,,0.25385100367479024,800
-other_writer,0.96,0.96875,0.7076988654769957,800
-bad_photo,0.8875,0.94125,0.5581593495421111,800
