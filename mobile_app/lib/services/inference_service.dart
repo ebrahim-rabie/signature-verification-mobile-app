@@ -62,35 +62,70 @@ class DeviceParitySample {
   final double maxAbsoluteDifference;
   final double meanAbsoluteDifference;
   final double cosineSimilarity;
+  final double cosineDistance;
+  final double maxPixelDifference;
+  final double meanPixelDifference;
+  final int differentPixels;
+  final int pixelCount;
+  final String firstDifferentStage;
+  final String appPreprocessedPng;
+  final String pythonPreprocessedPng;
 
   const DeviceParitySample({
     required this.file,
     required this.maxAbsoluteDifference,
     required this.meanAbsoluteDifference,
     required this.cosineSimilarity,
+    required this.cosineDistance,
+    required this.maxPixelDifference,
+    required this.meanPixelDifference,
+    required this.differentPixels,
+    required this.pixelCount,
+    required this.firstDifferentStage,
+    required this.appPreprocessedPng,
+    required this.pythonPreprocessedPng,
   });
 
-  factory DeviceParitySample.fromMap(Map<dynamic, dynamic> data) =>
-      DeviceParitySample(
-        file: data['file'] as String,
-        maxAbsoluteDifference: (data['max_abs_difference'] as num).toDouble(),
-        meanAbsoluteDifference: (data['mean_abs_difference'] as num).toDouble(),
-        cosineSimilarity: (data['cosine_similarity'] as num).toDouble(),
-      );
+  factory DeviceParitySample.fromMap(Map<dynamic, dynamic> data) {
+    final pixels = data['pixel_difference'] as Map<dynamic, dynamic>;
+    return DeviceParitySample(
+      file: data['file'] as String,
+      maxAbsoluteDifference: (data['max_abs_difference'] as num).toDouble(),
+      meanAbsoluteDifference: (data['mean_abs_difference'] as num).toDouble(),
+      cosineSimilarity: (data['cosine_similarity'] as num).toDouble(),
+      cosineDistance: (data['cosine_distance'] as num).toDouble(),
+      maxPixelDifference: (pixels['max_abs_difference'] as num).toDouble(),
+      meanPixelDifference: (pixels['mean_abs_difference'] as num).toDouble(),
+      differentPixels: (pixels['different_pixels'] as num).toInt(),
+      pixelCount: (pixels['pixel_count'] as num).toInt(),
+      firstDifferentStage: data['first_different_stage'] as String,
+      appPreprocessedPng: data['app_preprocessed_png'] as String,
+      pythonPreprocessedPng: data['python_preprocessed_png'] as String,
+    );
+  }
 
   String format() =>
       '$file\n  max |delta|: ${maxAbsoluteDifference.toStringAsExponential(4)}'
       '\n  mean |delta|: ${meanAbsoluteDifference.toStringAsExponential(4)}'
-      '\n  cosine similarity: ${cosineSimilarity.toStringAsFixed(7)}';
+      '\n  cosine distance: ${cosineDistance.toStringAsExponential(4)}'
+      '\n  cosine similarity: ${cosineSimilarity.toStringAsFixed(7)}'
+      '\n  input pixel difference: $differentPixels/$pixelCount pixels; '
+      'max ${maxPixelDifference.toStringAsFixed(0)}, '
+      'mean ${meanPixelDifference.toStringAsFixed(6)}'
+      '\n  first different stage: $firstDifferentStage'
+      '\n  app PNG: $appPreprocessedPng'
+      '\n  Python PNG: $pythonPreprocessedPng';
 }
 
 class DeviceParityReport {
   final List<DeviceParitySample> samples;
   final double maximumAbsoluteDifference;
+  final String jsonPath;
 
   const DeviceParityReport({
     required this.samples,
     required this.maximumAbsoluteDifference,
+    required this.jsonPath,
   });
 
   factory DeviceParityReport.fromMap(Map<dynamic, dynamic> data) =>
@@ -103,6 +138,7 @@ class DeviceParityReport {
             .toList(),
         maximumAbsoluteDifference: (data['max_abs_difference'] as num)
             .toDouble(),
+        jsonPath: data['json_path'] as String,
       );
 
   String format() => [
@@ -110,6 +146,7 @@ class DeviceParityReport {
     'Overall maximum |delta|: '
         '${maximumAbsoluteDifference.toStringAsExponential(4)}',
     ...samples.map((sample) => sample.format()),
+    'Full JSON: $jsonPath',
   ].join('\n');
 }
 
@@ -167,7 +204,9 @@ class PlatformEmbeddingService implements EmbeddingService {
           'Expected ${AppConstants.embeddingDimension} dimensions, got ${values.length}.',
         );
       }
-      return SignatureEmbedding(values);
+      final rawPreview = raw['previewPng'];
+      final previewPng = rawPreview is Uint8List ? rawPreview : null;
+      return SignatureEmbedding(values, previewPng: previewPng);
     } on PlatformException catch (error) {
       throw EmbeddingException(error.message ?? 'Local inference failed.');
     }

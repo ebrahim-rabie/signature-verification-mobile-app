@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -10,6 +12,7 @@ import '../widgets/signature_flow_components.dart';
 import 'photo_resize_screen.dart';
 import 'photo_tips_screen.dart';
 import 'result_screen.dart';
+import 'signature_pad_screen.dart';
 
 class VerificationScreen extends ConsumerStatefulWidget {
   const VerificationScreen({super.key});
@@ -24,6 +27,22 @@ class _VerificationScreenState extends ConsumerState<VerificationScreen> {
   bool _permissionDenied = false;
   String? _message;
   String? _busyMessage;
+  late final CameraService _cameraService;
+
+  @override
+  void initState() {
+    super.initState();
+    _cameraService = ref.read(cameraServiceProvider);
+  }
+
+  @override
+  void dispose() {
+    final pendingPath = _path;
+    if (pendingPath != null) {
+      unawaited(_cameraService.deleteTemporary(pendingPath));
+    }
+    super.dispose();
+  }
 
   Future<bool> _showPhotoTips() async {
     if (ref.read(sessionControllerProvider).hasSeenPhotoTips) return true;
@@ -54,7 +73,7 @@ class _VerificationScreenState extends ConsumerState<VerificationScreen> {
         : await service.importImage();
     final result = outcome.result;
     String? selectedPath = result?.path;
-    if (result != null && fromCamera && mounted) {
+    if (result != null && mounted) {
       selectedPath = await Navigator.of(context).push<String>(
         MaterialPageRoute<String>(
           builder: (_) => PhotoResizeScreen(imagePath: result.path),
@@ -65,6 +84,10 @@ class _VerificationScreenState extends ConsumerState<VerificationScreen> {
     if (!mounted) {
       if (selectedPath != null) await service.deleteTemporary(selectedPath);
       return;
+    }
+    if (selectedPath != null && _path != null && _path != selectedPath) {
+      await service.deleteTemporary(_path!);
+      if (!mounted) return;
     }
     setState(() {
       _busy = false;
@@ -84,6 +107,36 @@ class _VerificationScreenState extends ConsumerState<VerificationScreen> {
         };
       }
     });
+  }
+
+  Future<void> _drawSignature() async {
+    if (_busy) return;
+    final drawnPath = await Navigator.of(context).push<String>(
+      MaterialPageRoute<String>(
+        builder: (_) => const SignaturePadScreen(
+          step: 4,
+          total: 4,
+          stepLabel: 'Signature',
+        ),
+      ),
+    );
+    if (!mounted) {
+      if (drawnPath != null) {
+        await ref.read(cameraServiceProvider).deleteTemporary(drawnPath);
+      }
+      return;
+    }
+    if (drawnPath != null) {
+      if (_path != null && _path != drawnPath) {
+        await ref.read(cameraServiceProvider).deleteTemporary(_path!);
+      }
+      if (!mounted) return;
+      setState(() {
+        _path = drawnPath;
+        _permissionDenied = false;
+        _message = null;
+      });
+    }
   }
 
   Future<void> _verify() async {
@@ -148,23 +201,28 @@ class _VerificationScreenState extends ConsumerState<VerificationScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const Text('Verify signature'),
-      actions: const <Widget>[SessionActions()],
-    ),
-    body: SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 8, 18, 24),
-        children: <Widget>[
-          const FlowProgress(step: 4, total: 4, label: 'New signature'),
-          const SizedBox(height: 12),
-          Text(
-            'Compare a new signature with your three saved references.',
-            style: Theme.of(context).textTheme.bodyLarge,
-          ),
-          const SizedBox(height: 16),
-          ReferenceTiles(count: 3),
+  Widget build(BuildContext context) {
+    final session = ref.watch(sessionControllerProvider);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Verify signature'),
+        actions: const <Widget>[SessionActions()],
+      ),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 24),
+          children: <Widget>[
+            const FlowProgress(step: 4, total: 4, label: 'New signature'),
+            const SizedBox(height: 12),
+            Text(
+              'Compare a new signature with your three saved references.',
+              style: Theme.of(context).textTheme.bodyLarge,
+            ),
+            const SizedBox(height: 16),
+            ReferenceTiles(
+              count: session.referenceCount,
+              previews: session.references.map((r) => r.previewPng).toList(),
+            ),
           const SizedBox(height: 16),
           SignaturePreview(
             imagePath: _path,
@@ -225,13 +283,20 @@ class _VerificationScreenState extends ConsumerState<VerificationScreen> {
             ),
             const SizedBox(height: 9),
             OutlinedButton.icon(
+              onPressed: _drawSignature,
+              icon: const Icon(Icons.draw_outlined),
+              label: const Text('Draw on screen'),
+            ),
+            const SizedBox(height: 9),
+            OutlinedButton.icon(
               onPressed: () => _pick(fromCamera: false),
               icon: const Icon(Icons.photo_library_outlined),
               label: const Text('Choose from gallery'),
             ),
           ],
-        ],
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

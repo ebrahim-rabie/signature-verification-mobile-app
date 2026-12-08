@@ -67,14 +67,27 @@ void main() {
     expect(result.decision, VerificationDecision.genuine);
   });
 
-  test('minimum distance aggregation matches the exported config', () {
+  test('minimum distance aggregation works as expected', () {
     final references = [
       SignatureEmbedding(_axis(0)),
       SignatureEmbedding(_axis(1)),
       SignatureEmbedding(_axis(2)),
     ];
     final query = SignatureEmbedding(_axis(0));
-    expect(_service().aggregateDistance(query, references), closeTo(0.0, 1e-6));
+    expect(_service(aggregation: AggregationStrategy.min).aggregateDistance(query, references), closeTo(0.0, 1e-6));
+  });
+
+  test('mean distance aggregation matches the exported v3 config', () {
+    final references = [
+      SignatureEmbedding(_axis(0)),
+      SignatureEmbedding(_axis(1)),
+      SignatureEmbedding(_axis(2)),
+    ];
+    final query = SignatureEmbedding(_axis(0));
+    expect(
+      _service(aggregation: AggregationStrategy.mean).aggregateDistance(query, references),
+      closeTo(2.0 / 3.0, 1e-6),
+    );
   });
 
   test('consistency check identifies the reference unlike the other two', () {
@@ -98,6 +111,40 @@ void main() {
     expect(result.consistencyScore, closeTo(1.0, 1e-6));
     expect(result.averageDistances, everyElement(closeTo(1.0, 1e-6)));
     expect(result.hasWarning, isFalse);
+  });
+
+  test('default config accepts similarity >= 0.50 and rejects below 0.50', () {
+    final service = VerificationService(VerificationConfig.defaults());
+    expect(service.config.distanceThreshold, closeTo(0.5, 1e-6));
+    final reference = SignatureEmbedding(_axis(0));
+
+    // dot product = 0.50 -> similarity = 0.50, distance = 0.50 (accepted)
+    final atBoundary = SignatureEmbedding(<double>[
+      0.5,
+      0.8660254037844386,
+      ...List<double>.filled(126, 0),
+    ]);
+    final accepted = service.verify(atBoundary, [
+      reference,
+      reference,
+      reference,
+    ]);
+    expect(accepted.similarity, closeTo(0.5, 1e-6));
+    expect(accepted.decision, VerificationDecision.genuine);
+
+    // dot product = 0.49 -> similarity = 0.49, distance = 0.51 (rejected)
+    final belowBoundary = SignatureEmbedding(<double>[
+      0.49,
+      0.8717224328878993,
+      ...List<double>.filled(126, 0),
+    ]);
+    final rejected = service.verify(belowBoundary, [
+      reference,
+      reference,
+      reference,
+    ]);
+    expect(rejected.similarity, closeTo(0.49, 1e-6));
+    expect(rejected.decision, VerificationDecision.rejected);
   });
 
   test('near-identical embedding is detected as a duplicate reference', () {

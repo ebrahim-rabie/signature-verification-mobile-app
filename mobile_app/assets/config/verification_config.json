@@ -1,8 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "model_file": "signature_encoder.tflite",
   "model_variant": "float16",
   "input": {
+    "height": 128,
+    "width": 256,
     "size": 128,
     "channels": 1,
     "layout": "NHWC",
@@ -12,19 +14,22 @@
   "embedding_dim": 128,
   "distance": "1 - dot(u, v) with L2-normalised embeddings (cosine distance)",
   "n_references": 3,
-  "aggregation": "min",
+  "aggregation": "mean",
   "decision": {
-    "accept_if_distance_leq": 0.21220022439956665,
+    "accept_if_distance_leq": 0.5,
+    "accept_if_distance_leq_calibrated": 0.2808486521244049,
+    "accept_if_distance_leq_clean_only": 0.2780884802341461,
     "similarity": "1 - distance",
-    "calibrated_on": "validation writers only"
+    "calibrated_on": "CEDAR validation writers (clean + photo-sim); app decision threshold overridden to 0.50 similarity"
   },
   "consistency_check": {
-    "warn_if_max_avg_distance_gt": 0.5009900331497192,
+    "warn_if_max_avg_distance_gt": 0.4079968631267547,
     "criterion": "for each reference: mean distance to the other references; outlier = the largest",
     "score": "mean pairwise distance"
   },
   "preprocessing": {
-    "size": 128,
+    "height": 128,
+    "width": 256,
     "max_side": 1600,
     "min_side": 48,
     "crop_margin": 0.08,
@@ -32,7 +37,11 @@
     "min_ink_ratio": 0.0004
   },
   "dataset": {
-    "source": "shreelakshmigp/cedardataset",
-    "kind": "cedar"
+    "sources": [
+      "shreelakshmigp/cedardataset",
+      "ishanikathuria/handwritten-signature-datasets (BHSig260)",
+      "robinreni/signature-verification-dataset (ICDAR2011)"
+    ],
+    "eval_split": "cedar_writer_splits.json (11 val, 8 test)"
   }
 }

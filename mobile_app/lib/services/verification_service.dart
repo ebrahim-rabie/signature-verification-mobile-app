@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -23,7 +24,7 @@ class VerificationConfig {
   factory VerificationConfig.defaults() => const VerificationConfig(
     distanceThreshold: AppConstants.defaultDistanceThreshold,
     consistencyThreshold: AppConstants.defaultConsistencyThreshold,
-    aggregation: AggregationStrategy.min,
+    aggregation: AggregationStrategy.mean,
   );
 }
 
@@ -46,10 +47,14 @@ final verificationConfigProvider = FutureProvider<VerificationConfig>((
           AppConstants.defaultConsistencyThreshold,
       aggregation: AggregationStrategy.values.firstWhere(
         (value) => value.name == aggregationName,
-        orElse: () => AggregationStrategy.min,
+        orElse: () => AggregationStrategy.mean,
       ),
     );
-  } on Exception {
+  } on Exception catch (error) {
+    debugPrint(
+      'Warning: Failed to load ${AppConstants.configAsset} ($error); '
+      'using built-in default verification thresholds.',
+    );
     return VerificationConfig.defaults();
   }
 });
@@ -124,6 +129,7 @@ class VerificationService {
       distanceThreshold: config.distanceThreshold,
       similarity: 1.0 - distance,
       similarities: similarities(query, references),
+      queryPreviewPng: query.previewPng,
     );
   }
 

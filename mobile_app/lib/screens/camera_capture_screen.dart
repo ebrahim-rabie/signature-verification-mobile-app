@@ -1,5 +1,9 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../services/service_providers.dart';
@@ -27,6 +31,9 @@ class _CameraCaptureScreenState extends ConsumerState<CameraCaptureScreen>
     with WidgetsBindingObserver {
   CameraController? _controller;
   bool _takingPhoto = false;
+  bool _torchOn = false;
+  Offset? _focusPoint;
+  Timer? _focusTimer;
   String? _error;
   int _cameraGeneration = 0;
 
@@ -62,6 +69,7 @@ class _CameraCaptureScreenState extends ConsumerState<CameraCaptureScreen>
       final old = _controller;
       setState(() {
         _controller = controller;
+        _torchOn = false;
         _error = null;
       });
       await old?.dispose();
@@ -95,17 +103,59 @@ class _CameraCaptureScreenState extends ConsumerState<CameraCaptureScreen>
     }
   }
 
+  Future<void> _toggleTorch() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final next = !_torchOn;
+    try {
+      await controller.setFlashMode(next ? FlashMode.torch : FlashMode.off);
+      if (mounted) {
+        HapticFeedback.selectionClick();
+        setState(() => _torchOn = next);
+      }
+    } on Exception {
+      // Some devices/emulators do not expose torch mode.
+    }
+  }
+
+  Future<void> _onTapToFocus(TapDownDetails details, BoxConstraints box) async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final local = details.localPosition;
+    final nx = (local.dx / box.maxWidth).clamp(0.0, 1.0);
+    final ny = (local.dy / box.maxHeight).clamp(0.0, 1.0);
+    _focusTimer?.cancel();
+    setState(() => _focusPoint = local);
+    _focusTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _focusPoint = null);
+    });
+    try {
+      await controller.setFocusPoint(Offset(nx, ny));
+      await controller.setExposurePoint(Offset(nx, ny));
+    } on Exception {
+      // Focus point API may not be supported on all cameras.
+    }
+  }
+
   Future<void> _takePicture() async {
     final controller = _controller;
     if (_takingPhoto || controller == null || !controller.value.isInitialized) {
       return;
     }
+    HapticFeedback.mediumImpact();
     setState(() {
       _takingPhoto = true;
       _error = null;
     });
     try {
       final photo = await controller.takePicture();
+      if (_torchOn) {
+        try {
+          await controller.setFlashMode(FlashMode.off);
+        } on Exception {
+          // Non-fatal.
+        }
+      }
       if (mounted) Navigator.of(context).pop(photo.path);
     } on CameraException catch (error) {
       if (mounted) setState(() => _error = _cameraMessage(error));
@@ -119,6 +169,7 @@ class _CameraCaptureScreenState extends ConsumerState<CameraCaptureScreen>
   @override
   void dispose() {
     _cameraGeneration++;
+    _focusTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _controller?.dispose();
     super.dispose();
@@ -131,7 +182,17 @@ class _CameraCaptureScreenState extends ConsumerState<CameraCaptureScreen>
     return Scaffold(
       appBar: AppBar(
         title: Text('${widget.stepLabel} ${widget.step} of ${widget.total}'),
-        actions: const <Widget>[SessionActions()],
+        actions: <Widget>[
+          if (ready)
+            IconButton(
+              tooltip: _torchOn ? 'Turn flash off' : 'Turn flash on',
+              icon: Icon(
+                _torchOn ? Icons.flash_on_rounded : Icons.flash_off_rounded,
+              ),
+              onPressed: _toggleTorch,
+            ),
+          const SessionActions(),
+        ],
       ),
       body: SafeArea(
         child: Padding(
@@ -159,14 +220,44 @@ class _CameraCaptureScreenState extends ConsumerState<CameraCaptureScreen>
                     color: Colors.black,
                     child: Center(
                       child: ready
-                          ? Stack(
-                              fit: StackFit.expand,
-                              children: <Widget>[
-                                CameraPreview(controller!),
-                                const IgnorePointer(
-                                  child: CustomPaint(painter: _GuidePainter()),
-                                ),
-                              ],
+                          ? LayoutBuilder(
+                              builder: (context, constraints) =>
+                                  GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTapDown: (details) =>
+                                        _onTapToFocus(details, constraints),
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: <Widget>[
+                                        CameraPreview(controller!),
+                                        const IgnorePointer(
+                                          child: CustomPaint(
+                                            painter: _GuidePainter(),
+                                          ),
+                                        ),
+                                        if (_focusPoint != null)
+                                          Positioned(
+                                            left: _focusPoint!.dx - 26,
+                                            top: _focusPoint!.dy - 26,
+                                            child: IgnorePointer(
+                                              child: Container(
+                                                width: 52,
+                                                height: 52,
+                                                decoration: BoxDecoration(
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: const Color(
+                                                      0xFF80CBC4,
+                                                    ),
+                                                    width: 2.5,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
                             )
                           : _error == null
                           ? const CircularProgressIndicator()
@@ -239,19 +330,27 @@ class _GuidePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final frameWidth = size.width * 0.88;
+    final frameHeight = math.min(frameWidth / 2.0, size.height * 0.42);
     final frame = Rect.fromCenter(
       center: Offset(size.width / 2, size.height / 2),
-      width: size.width * 0.84,
-      height: size.height * 0.34,
+      width: frameWidth,
+      height: frameHeight,
+    );
+    final rrect = RRect.fromRectAndRadius(frame, const Radius.circular(14));
+    final shade = Path()
+      ..addRect(Offset.zero & size)
+      ..addRRect(rrect)
+      ..fillType = PathFillType.evenOdd;
+    canvas.drawPath(
+      shade,
+      Paint()..color = Colors.black.withValues(alpha: 0.42),
     );
     final paint = Paint()
       ..color = Colors.white
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(frame, const Radius.circular(14)),
-      paint,
-    );
+      ..strokeWidth = 2.5;
+    canvas.drawRRect(rrect, paint);
     const corner = 22.0;
     final cornerPaint = Paint()
       ..color = const Color(0xFF80CBC4)

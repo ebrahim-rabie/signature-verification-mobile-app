@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
 import '../services/verification_service.dart';
@@ -8,8 +10,13 @@ enum ReferenceReviewAction { finish, recaptureOutlier, continueAnyway }
 
 class ReferenceReviewScreen extends StatelessWidget {
   final ReferenceConsistency consistency;
+  final List<Uint8List?> previews;
 
-  const ReferenceReviewScreen({super.key, required this.consistency});
+  const ReferenceReviewScreen({
+    super.key,
+    required this.consistency,
+    this.previews = const <Uint8List?>[],
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -31,7 +38,11 @@ class ReferenceReviewScreen extends StatelessWidget {
               style: Theme.of(context).textTheme.titleLarge,
             ),
             const SizedBox(height: 16),
-            ReferenceTiles(count: 3, highlightedIndex: outlier),
+            ReferenceTiles(
+              count: 3,
+              highlightedIndex: outlier,
+              previews: previews,
+            ),
             const SizedBox(height: 20),
             Text(
               'Distance between each pair',

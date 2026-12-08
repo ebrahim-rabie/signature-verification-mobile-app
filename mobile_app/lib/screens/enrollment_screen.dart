@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -12,6 +14,7 @@ import '../widgets/signature_flow_components.dart';
 import 'photo_resize_screen.dart';
 import 'photo_tips_screen.dart';
 import 'reference_review_screen.dart';
+import 'signature_pad_screen.dart';
 
 class EnrollmentScreen extends ConsumerStatefulWidget {
   const EnrollmentScreen({super.key});
@@ -25,9 +28,27 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
   bool _busy = false;
   bool _permissionDenied = false;
   String? _message;
+  String? _bannerTitle;
+  bool _bannerIsGood = false;
   String? _busyMessage;
   bool _completed = false;
   ReferenceConsistency? _consistency;
+  late final CameraService _cameraService;
+
+  @override
+  void initState() {
+    super.initState();
+    _cameraService = ref.read(cameraServiceProvider);
+  }
+
+  @override
+  void dispose() {
+    final pendingPath = _path;
+    if (pendingPath != null) {
+      unawaited(_cameraService.deleteTemporary(pendingPath));
+    }
+    super.dispose();
+  }
 
   Future<bool> _showPhotoTips() async {
     final session = ref.read(sessionControllerProvider);
@@ -51,6 +72,8 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
       _busyMessage = fromCamera ? 'Opening camera…' : 'Opening gallery…';
       _permissionDenied = false;
       _message = null;
+      _bannerTitle = null;
+      _bannerIsGood = false;
     });
     final service = ref.read(cameraServiceProvider);
     final navigator = Navigator.of(context);
@@ -62,7 +85,7 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
         : await service.importImage();
     final result = outcome.result;
     String? selectedPath = result?.path;
-    if (result != null && fromCamera && mounted) {
+    if (result != null && mounted) {
       selectedPath = await Navigator.of(context).push<String>(
         MaterialPageRoute<String>(
           builder: (_) => PhotoResizeScreen(imagePath: result.path),
@@ -74,6 +97,10 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
       if (selectedPath != null) await service.deleteTemporary(selectedPath);
       return;
     }
+    if (selectedPath != null && _path != null && _path != selectedPath) {
+      await service.deleteTemporary(_path!);
+      if (!mounted) return;
+    }
     setState(() {
       _busy = false;
       _busyMessage = null;
@@ -81,6 +108,10 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
         _path = selectedPath;
       } else {
         _permissionDenied = outcome.status == CaptureStatus.permissionDenied;
+        _bannerIsGood = false;
+        _bannerTitle = _permissionDenied
+            ? 'Permission needed'
+            : 'Check this photo';
         _message = switch (outcome.status) {
           CaptureStatus.cancelled when result != null =>
             'Photo adjustment cancelled.',
@@ -93,6 +124,38 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
     });
   }
 
+  Future<void> _drawSignature() async {
+    if (_busy || _completed) return;
+    final drawnPath = await Navigator.of(context).push<String>(
+      MaterialPageRoute<String>(
+        builder: (_) => SignaturePadScreen(
+          step: ref.read(sessionControllerProvider).captureIndex,
+          total: AppConstants.requiredReferences,
+          stepLabel: 'Reference',
+        ),
+      ),
+    );
+    if (!mounted) {
+      if (drawnPath != null) {
+        await ref.read(cameraServiceProvider).deleteTemporary(drawnPath);
+      }
+      return;
+    }
+    if (drawnPath != null) {
+      if (_path != null && _path != drawnPath) {
+        await ref.read(cameraServiceProvider).deleteTemporary(_path!);
+      }
+      if (!mounted) return;
+      setState(() {
+        _path = drawnPath;
+        _permissionDenied = false;
+        _message = null;
+        _bannerTitle = null;
+        _bannerIsGood = false;
+      });
+    }
+  }
+
   Future<void> _useSignature() async {
     if (_busy) return;
     final path = _path;
@@ -101,6 +164,8 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
       _busy = true;
       _busyMessage = 'Checking the photo on this phone…';
       _message = null;
+      _bannerTitle = null;
+      _bannerIsGood = false;
     });
 
     final issue = await ref
@@ -111,6 +176,8 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
       setState(() {
         _busy = false;
         _busyMessage = null;
+        _bannerTitle = 'Check this photo';
+        _bannerIsGood = false;
         _message = issue;
       });
       return;
@@ -130,6 +197,8 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
         setState(() {
           _busy = false;
           _busyMessage = null;
+          _bannerTitle = 'Check this photo';
+          _bannerIsGood = false;
           _message =
               'This image is almost identical to a saved reference. Retake it.';
         });
@@ -142,16 +211,21 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
         _consistency = verifier.checkReferenceConsistency(session.references);
       }
       var completed = session.isComplete;
-      var message =
+      String? message =
           'Reference ${session.referenceCount} of '
           '${AppConstants.requiredReferences} saved.';
+      String? bannerTitle = 'Reference saved';
+      var bannerIsGood = true;
 
       final consistency = _consistency;
       if (session.isComplete && consistency != null) {
         if (!mounted) return;
         final action = await Navigator.of(context).push<ReferenceReviewAction>(
           MaterialPageRoute<ReferenceReviewAction>(
-            builder: (_) => ReferenceReviewScreen(consistency: consistency),
+            builder: (_) => ReferenceReviewScreen(
+              consistency: consistency,
+              previews: session.references.map((r) => r.previewPng).toList(),
+            ),
           ),
         );
         if (!mounted) return;
@@ -163,11 +237,17 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
           _consistency = verifier.checkReferenceConsistency(
             ref.read(sessionControllerProvider).references,
           );
+          bannerTitle = 'Reference removed';
+          bannerIsGood = false;
           message = 'Reference ${outlier + 1} removed. Capture a replacement.';
         } else if (action == ReferenceReviewAction.continueAnyway) {
+          bannerTitle = 'Consistency warning';
+          bannerIsGood = false;
           message = 'Saved with a consistency warning.';
         } else if (action == ReferenceReviewAction.finish) {
-          message = 'Enrollment complete. You can verify a new signature.';
+          bannerTitle = null;
+          bannerIsGood = true;
+          message = null;
         } else {
           sessionController.removeLastReference();
           completed = false;
@@ -176,10 +256,14 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
                   ref.read(sessionControllerProvider).references,
                 )
               : null;
+          bannerTitle = 'Review cancelled';
+          bannerIsGood = false;
           message = 'Review cancelled. Capture the last reference again.';
         }
       } else if (session.isComplete) {
-        message = 'Enrollment complete. You can verify a new signature.';
+        bannerTitle = null;
+        bannerIsGood = true;
+        message = null;
       }
 
       await ref.read(cameraServiceProvider).deleteTemporary(path);
@@ -189,6 +273,8 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
         _busyMessage = null;
         _path = null;
         _completed = completed;
+        _bannerTitle = bannerTitle;
+        _bannerIsGood = bannerIsGood;
         _message = message;
       });
     } on EmbeddingException catch (error) {
@@ -196,9 +282,52 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
       setState(() {
         _busy = false;
         _busyMessage = null;
+        _bannerTitle = 'Check this photo';
+        _bannerIsGood = false;
         _message = error.message;
       });
     }
+  }
+
+  Future<void> _replaceReference(int index) async {
+    if (_busy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Replace reference ${index + 1}?'),
+        content: const Text(
+          'This removes the saved reference so you can capture or import a clearer photo.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Replace'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final controller = ref.read(sessionControllerProvider.notifier);
+    controller.removeReferenceAt(index);
+    final updated = ref.read(sessionControllerProvider);
+    ReferenceConsistency? nextConsistency;
+    if (updated.referenceCount >= 2) {
+      final verifier = await ref.read(verificationServiceProvider.future);
+      nextConsistency = verifier.checkReferenceConsistency(updated.references);
+    }
+    if (!mounted) return;
+    setState(() {
+      _completed = false;
+      _consistency = nextConsistency;
+      _bannerTitle = 'Reference removed';
+      _bannerIsGood = false;
+      _message =
+          'Reference ${index + 1} removed. Capture or import a replacement.';
+    });
   }
 
   Future<void> _retake() async {
@@ -210,6 +339,8 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
     setState(() {
       _path = null;
       _message = null;
+      _bannerTitle = null;
+      _bannerIsGood = false;
     });
   }
 
@@ -240,7 +371,11 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
               style: Theme.of(context).textTheme.bodyLarge,
             ),
             const SizedBox(height: 16),
-            ReferenceTiles(count: session.referenceCount),
+            ReferenceTiles(
+              count: session.referenceCount,
+              previews: session.references.map((r) => r.previewPng).toList(),
+              onTapReference: _busy ? null : _replaceReference,
+            ),
             const SizedBox(height: 16),
             SignaturePreview(
               imagePath: _path,
@@ -250,13 +385,19 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
             if (_message != null) ...<Widget>[
               const SizedBox(height: 14),
               StatusBanner(
-                title: _permissionDenied
-                    ? 'Permission needed'
-                    : 'Check this photo',
+                title:
+                    _bannerTitle ??
+                    (_permissionDenied
+                        ? 'Permission needed'
+                        : _bannerIsGood
+                        ? 'Reference saved'
+                        : 'Check this photo'),
                 message: _message!,
-                isGood: false,
+                isGood: _bannerIsGood,
                 icon: _permissionDenied
                     ? Icons.lock_outline
+                    : _bannerIsGood
+                    ? Icons.check_circle_outline
                     : Icons.photo_camera_back_outlined,
               ),
             ],
@@ -270,7 +411,7 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
               const SizedBox(height: 14),
               StatusBanner(
                 title:
-                    'Consistency ${consistency.consistencyScore.toStringAsFixed(2)} ? ${isConsistent ? 'Good' : 'Check'}',
+                    'Consistency ${consistency.consistencyScore.toStringAsFixed(2)} · ${isConsistent ? 'Good' : 'Check'}',
                 message:
                     'Early check from ${session.referenceCount} references. The final check uses all three.',
                 isGood: isConsistent,
@@ -323,6 +464,12 @@ class _EnrollmentScreenState extends ConsumerState<EnrollmentScreen> {
                 onPressed: () => _pick(fromCamera: true),
                 icon: const Icon(Icons.camera_alt_outlined),
                 label: const Text('Capture signature'),
+              ),
+              const SizedBox(height: 9),
+              OutlinedButton.icon(
+                onPressed: _drawSignature,
+                icon: const Icon(Icons.draw_outlined),
+                label: const Text('Draw on screen'),
               ),
               const SizedBox(height: 9),
               OutlinedButton.icon(

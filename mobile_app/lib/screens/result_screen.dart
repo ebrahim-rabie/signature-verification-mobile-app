@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/verification_result.dart';
@@ -7,12 +8,31 @@ import '../widgets/session_actions.dart';
 import 'home_screen.dart';
 import 'verification_screen.dart';
 
-class ResultScreen extends ConsumerWidget {
+class ResultScreen extends ConsumerStatefulWidget {
   const ResultScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final result = ref.watch(sessionControllerProvider).lastResult;
+  ConsumerState<ResultScreen> createState() => _ResultScreenState();
+}
+
+class _ResultScreenState extends ConsumerState<ResultScreen> {
+  @override
+  void initState() {
+    super.initState();
+    final result = ref.read(sessionControllerProvider).lastResult;
+    if (result != null) {
+      if (result.decision == VerificationDecision.genuine) {
+        HapticFeedback.lightImpact();
+      } else {
+        HapticFeedback.heavyImpact();
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = ref.watch(sessionControllerProvider);
+    final result = session.lastResult;
     if (result == null) {
       return Scaffold(
         appBar: AppBar(
@@ -66,10 +86,28 @@ class ResultScreen extends ConsumerWidget {
                       context,
                     ).textTheme.headlineSmall?.copyWith(color: accent),
                   ),
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                    child: Text(
+                      result.strengthLabel,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: accent,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   Text(
                     accepted
-                        ? 'This signature is close to at least one saved reference.'
+                        ? 'This signature is close enough to your saved references.'
                         : 'This signature is not close enough to the saved references.',
                     textAlign: TextAlign.center,
                   ),
@@ -94,19 +132,15 @@ class ResultScreen extends ConsumerWidget {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(99),
-                      child: LinearProgressIndicator(
-                        value: result.similarity.clamp(0.0, 1.0),
-                        minHeight: 9,
-                        color: accent,
-                        backgroundColor: colors.surfaceContainerHighest,
-                      ),
-                    ),
                     const SizedBox(height: 12),
+                    _SimilarityGauge(
+                      value: result.similarity,
+                      threshold: similarityLimit,
+                      accent: accent,
+                    ),
+                    const SizedBox(height: 10),
                     const Text(
-                      'Higher means more similar. It is not a probability.',
+                      'Marker shows the acceptance limit. Higher means more similar.',
                       textAlign: TextAlign.center,
                     ),
                     const SizedBox(height: 16),
@@ -126,6 +160,28 @@ class ResultScreen extends ConsumerWidget {
                 ),
               ),
             ),
+            if (result.queryPreviewPng != null) ...<Widget>[
+              const SizedBox(height: 12),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'What the AI saw (query)',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 10),
+                      _CleanedPreviewBox(
+                        bytes: result.queryPreviewPng!,
+                        height: 88,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.all(15),
@@ -155,15 +211,28 @@ class ResultScreen extends ConsumerWidget {
                 for (var i = 0; i < result.similarities.length; i++)
                   ListTile(
                     dense: true,
-                    leading: CircleAvatar(
-                      radius: 14,
-                      child: Text(
-                        '${i + 1}',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
+                    leading: i < session.references.length &&
+                            session.references[i].previewPng != null
+                        ? SizedBox(
+                            width: 64,
+                            height: 36,
+                            child: _CleanedPreviewBox(
+                              bytes: session.references[i].previewPng!,
+                              height: 36,
+                            ),
+                          )
+                        : CircleAvatar(
+                            radius: 14,
+                            child: Text(
+                              '${i + 1}',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
                     title: Text('Reference ${i + 1}'),
-                    trailing: Text(result.similarities[i].toStringAsFixed(3)),
+                    trailing: Text(
+                      result.similarities[i].toStringAsFixed(3),
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
                   ),
               ],
             ),
@@ -195,6 +264,83 @@ class ResultScreen extends ConsumerWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _SimilarityGauge extends StatelessWidget {
+  final double value;
+  final double threshold;
+  final Color accent;
+
+  const _SimilarityGauge({
+    required this.value,
+    required this.threshold,
+    required this.accent,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final clampedVal = value.clamp(0.0, 1.0);
+    final clampedThr = threshold.clamp(0.0, 1.0);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final markerLeft = (width * clampedThr - 1.5).clamp(0.0, width - 3.0);
+        return SizedBox(
+          height: 22,
+          child: Stack(
+            alignment: Alignment.centerLeft,
+            children: <Widget>[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(99),
+                child: LinearProgressIndicator(
+                  value: clampedVal,
+                  minHeight: 10,
+                  color: accent,
+                  backgroundColor: colors.surfaceContainerHighest,
+                ),
+              ),
+              Positioned(
+                left: markerLeft,
+                top: 1,
+                bottom: 1,
+                child: Container(
+                  width: 3,
+                  decoration: BoxDecoration(
+                    color: colors.onSurface,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CleanedPreviewBox extends StatelessWidget {
+  final Uint8List bytes;
+  final double height;
+
+  const _CleanedPreviewBox({required this.bytes, required this.height});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      height: height,
+      width: double.infinity,
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Image.memory(bytes, fit: BoxFit.contain, gaplessPlayback: true),
     );
   }
 }

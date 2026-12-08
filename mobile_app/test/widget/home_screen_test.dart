@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:signature_verification/core/constants/app_constants.dart';
 import 'package:signature_verification/models/signature_embedding.dart';
 import 'package:signature_verification/screens/home_screen.dart';
 import 'package:signature_verification/state/enrollment_session.dart';
@@ -20,7 +19,7 @@ void main() {
       ),
     );
 
-    expect(find.text(AppConstants.appTitle), findsOneWidget);
+    expect(find.text('Signature check'), findsOneWidget);
     expect(find.textContaining('Not enrolled (0/3 references)'), findsOneWidget);
 
     for (var index = 0; index < 3; index++) {

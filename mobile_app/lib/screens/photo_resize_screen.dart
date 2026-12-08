@@ -21,7 +21,7 @@ class _PhotoResizeScreenState extends State<PhotoResizeScreen> {
   static const double _handleRadius = 28;
 
   ui.Image? _image;
-  Rect? _cropRect;
+  Rect? _normalizedCropRect;
   Rect? _imageRect;
   Rect? _currentCropRect;
   Offset? _dragStart;
@@ -58,15 +58,91 @@ class _PhotoResizeScreenState extends State<PhotoResizeScreen> {
     }
   }
 
-  Rect _initialCrop(Rect imageRect) {
-    final marginX = imageRect.width * 0.1;
-    final marginY = imageRect.height * 0.1;
-    return Rect.fromLTRB(
-      imageRect.left + marginX,
-      imageRect.top + marginY,
-      imageRect.right - marginX,
-      imageRect.bottom - marginY,
+  Rect _denormalizeCrop(Rect normalized, Rect imageRect) {
+    final minSide = math.min(
+      _minimumCropSide,
+      math.min(imageRect.width, imageRect.height),
     );
+    var left = (imageRect.left + normalized.left * imageRect.width)
+        .clamp(imageRect.left, imageRect.right - minSide)
+        .toDouble();
+    var top = (imageRect.top + normalized.top * imageRect.height)
+        .clamp(imageRect.top, imageRect.bottom - minSide)
+        .toDouble();
+    var right = (imageRect.left + normalized.right * imageRect.width)
+        .clamp(left + minSide, imageRect.right)
+        .toDouble();
+    var bottom = (imageRect.top + normalized.bottom * imageRect.height)
+        .clamp(top + minSide, imageRect.bottom)
+        .toDouble();
+    return Rect.fromLTRB(left, top, right, bottom);
+  }
+
+  Rect _normalizeCrop(Rect crop, Rect imageRect) => Rect.fromLTRB(
+    ((crop.left - imageRect.left) / imageRect.width).clamp(0.0, 1.0).toDouble(),
+    ((crop.top - imageRect.top) / imageRect.height).clamp(0.0, 1.0).toDouble(),
+    ((crop.right - imageRect.left) / imageRect.width)
+        .clamp(0.0, 1.0)
+        .toDouble(),
+    ((crop.bottom - imageRect.top) / imageRect.height)
+        .clamp(0.0, 1.0)
+        .toDouble(),
+  );
+
+  Rect _initialCrop(Rect imageRect) {
+    final maxWidth = imageRect.width * 0.88;
+    final maxHeight = imageRect.height * 0.84;
+    var cropWidth = maxWidth;
+    var cropHeight = cropWidth / 2.0;
+    if (cropHeight > maxHeight) {
+      cropHeight = maxHeight;
+      cropWidth = math.min(maxWidth, cropHeight * 2.0);
+    }
+    return Rect.fromCenter(
+      center: imageRect.center,
+      width: cropWidth,
+      height: cropHeight,
+    );
+  }
+
+  Future<void> _rotate90() async {
+    final current = _image;
+    if (current == null || _saving) return;
+    setState(() => _saving = true);
+    try {
+      final newWidth = current.height;
+      final newHeight = current.width;
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.translate(newWidth.toDouble(), 0);
+      canvas.rotate(math.pi / 2.0);
+      canvas.drawImage(
+        current,
+        Offset.zero,
+        Paint()..filterQuality = FilterQuality.high,
+      );
+      final picture = recorder.endRecording();
+      final rotated = await picture.toImage(newWidth, newHeight);
+      picture.dispose();
+      if (!mounted) {
+        rotated.dispose();
+        return;
+      }
+      setState(() {
+        _image = rotated;
+        _normalizedCropRect = null;
+        _currentCropRect = null;
+        _saving = false;
+      });
+      current.dispose();
+    } on Exception catch (error) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = 'Could not rotate this photo: $error';
+        });
+      }
+    }
   }
 
   _CropDragMode _modeFor(Offset point, Rect crop) {
@@ -163,7 +239,7 @@ class _PhotoResizeScreenState extends State<PhotoResizeScreen> {
     }
 
     setState(() {
-      _cropRect = updated;
+      _normalizedCropRect = _normalizeCrop(updated, imageRect);
       _currentCropRect = updated;
     });
   }
@@ -248,7 +324,15 @@ class _PhotoResizeScreenState extends State<PhotoResizeScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Resize Photo'),
-        actions: const <Widget>[SessionActions()],
+        actions: <Widget>[
+          if (image != null)
+            IconButton(
+              tooltip: 'Rotate 90°',
+              icon: const Icon(Icons.rotate_right_rounded),
+              onPressed: _saving ? null : _rotate90,
+            ),
+          const SessionActions(),
+        ],
       ),
       body: SafeArea(
         child: Padding(
@@ -282,7 +366,10 @@ class _PhotoResizeScreenState extends State<PhotoResizeScreen> {
                             fitted.destination,
                             Offset.zero & constraints.biggest,
                           );
-                          final crop = _cropRect ?? _initialCrop(imageRect);
+                          final normalized = _normalizedCropRect;
+                          final crop = normalized == null
+                              ? _initialCrop(imageRect)
+                              : _denormalizeCrop(normalized, imageRect);
                           _imageRect = imageRect;
                           _currentCropRect = crop;
                           return GestureDetector(

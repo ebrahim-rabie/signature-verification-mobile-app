@@ -1,12 +1,14 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 class SignatureEmbedding {
   final Float32List values;
+  final Uint8List? previewPng;
 
-  SignatureEmbedding(List<double> values)
+  SignatureEmbedding(List<double> values, {this.previewPng})
       : values = Float32List.fromList(values);
 
-  SignatureEmbedding.fromFloat32List(this.values);
+  SignatureEmbedding.fromFloat32List(this.values, {this.previewPng});
 
   int get dimension => values.length;
 
@@ -18,7 +20,7 @@ class SignatureEmbedding {
     if (norm == 0.0) {
       return SignatureEmbedding(values);
     }
-    final scale = 1.0 / _sqrt(norm);
+    final scale = 1.0 / math.sqrt(norm);
     return SignatureEmbedding(values.map((value) => value * scale).toList());
   }
 
@@ -29,13 +31,5 @@ class SignatureEmbedding {
       total += values[i] * other.values[i];
     }
     return total;
-  }
-
-  static double _sqrt(double value) {
-    var guess = value;
-    for (var i = 0; i < 12; i++) {
-      guess = (guess + value / guess) / 2.0;
-    }
-    return guess;
   }
 }

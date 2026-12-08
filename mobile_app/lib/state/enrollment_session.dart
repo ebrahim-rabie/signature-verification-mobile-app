@@ -7,11 +7,13 @@ import '../models/verification_result.dart';
 class EnrollmentSession {
   final List<SignatureEmbedding> references;
   final VerificationResult? lastResult;
+  final List<VerificationResult> history;
   final bool hasSeenPhotoTips;
 
   const EnrollmentSession({
     this.references = const <SignatureEmbedding>[],
     this.lastResult,
+    this.history = const <VerificationResult>[],
     this.hasSeenPhotoTips = false,
   });
 
@@ -30,6 +32,19 @@ class SessionController extends StateNotifier<EnrollmentSession> {
     }
     state = EnrollmentSession(
       references: <SignatureEmbedding>[...state.references, embedding],
+      history: state.history,
+      hasSeenPhotoTips: state.hasSeenPhotoTips,
+    );
+  }
+
+  void replaceReferenceAt(int index, SignatureEmbedding embedding) {
+    if (index < 0 || index >= state.references.length) {
+      return;
+    }
+    final updated = List<SignatureEmbedding>.of(state.references);
+    updated[index] = embedding;
+    state = EnrollmentSession(
+      references: updated,
       hasSeenPhotoTips: state.hasSeenPhotoTips,
     );
   }
@@ -57,9 +72,14 @@ class SessionController extends StateNotifier<EnrollmentSession> {
   }
 
   void setResult(VerificationResult result) {
+    final updatedHistory = <VerificationResult>[
+      result,
+      ...state.history,
+    ].take(10).toList();
     state = EnrollmentSession(
       references: state.references,
       lastResult: result,
+      history: updatedHistory,
       hasSeenPhotoTips: state.hasSeenPhotoTips,
     );
   }
@@ -67,6 +87,7 @@ class SessionController extends StateNotifier<EnrollmentSession> {
   void clearResult() {
     state = EnrollmentSession(
       references: state.references,
+      history: state.history,
       hasSeenPhotoTips: state.hasSeenPhotoTips,
     );
   }
@@ -76,6 +97,7 @@ class SessionController extends StateNotifier<EnrollmentSession> {
     state = EnrollmentSession(
       references: state.references,
       lastResult: state.lastResult,
+      history: state.history,
       hasSeenPhotoTips: true,
     );
   }

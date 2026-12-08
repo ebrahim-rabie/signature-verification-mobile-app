@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 enum VerificationDecision { genuine, rejected }
 
 class VerificationResult {
@@ -6,16 +8,30 @@ class VerificationResult {
   final double distanceThreshold;
   final double similarity;
   final List<double> similarities;
+  final Uint8List? queryPreviewPng;
+  final DateTime checkedAt;
 
-  const VerificationResult({
+  VerificationResult({
     required this.decision,
     required this.distance,
     required this.distanceThreshold,
     required this.similarity,
     required this.similarities,
-  });
+    this.queryPreviewPng,
+    DateTime? checkedAt,
+  }) : checkedAt = checkedAt ?? DateTime.now();
 
   double get score => similarity;
+
+  double get similarityThreshold => 1.0 - distanceThreshold;
+
+  String get strengthLabel {
+    final margin = distanceThreshold - distance;
+    if (decision == VerificationDecision.genuine) {
+      return margin >= 0.06 ? 'Strong match' : 'Borderline match';
+    }
+    return (-margin) >= 0.06 ? 'Clear non-match' : 'Borderline non-match';
+  }
 
   String get decisionLabel => switch (decision) {
         VerificationDecision.genuine => 'Model match',

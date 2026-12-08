@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/constants/app_constants.dart';
+import '../models/verification_result.dart';
 import '../state/enrollment_session.dart';
 import '../widgets/session_actions.dart';
 import '../widgets/signature_flow_components.dart';
@@ -99,7 +100,12 @@ class HomeScreen extends ConsumerWidget {
                       ],
                     ),
                     const SizedBox(height: 16),
-                    ReferenceTiles(count: session.referenceCount),
+                    ReferenceTiles(
+                      count: session.referenceCount,
+                      previews: session.references
+                          .map((r) => r.previewPng)
+                          .toList(),
+                    ),
                     const SizedBox(height: 14),
                     Text(
                       session.isComplete
@@ -145,7 +151,9 @@ class HomeScreen extends ConsumerWidget {
             const SizedBox(height: 6),
             TextButton.icon(
               onPressed:
-                  session.referenceCount == 0 && session.lastResult == null
+                  session.referenceCount == 0 &&
+                      session.lastResult == null &&
+                      session.history.isEmpty
                   ? null
                   : () {
                       ref.read(sessionControllerProvider.notifier).reset();
@@ -160,6 +168,48 @@ class HomeScreen extends ConsumerWidget {
               icon: const Icon(Icons.restart_alt),
               label: const Text('Start over'),
             ),
+            if (session.history.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 16),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'Recent checks (this session only)',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 6),
+                      for (var i = 0; i < session.history.length; i++)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            session.history[i].decision ==
+                                    VerificationDecision.genuine
+                                ? Icons.check_circle_outline
+                                : Icons.cancel_outlined,
+                            color:
+                                session.history[i].decision ==
+                                    VerificationDecision.genuine
+                                ? const Color(0xFF35A36E)
+                                : colors.error,
+                          ),
+                          title: Text(session.history[i].strengthLabel),
+                          subtitle: Text(
+                            'Check #${session.history.length - i}',
+                          ),
+                          trailing: Text(
+                            '${(session.history[i].similarity * 100).clamp(0, 100).toStringAsFixed(0)}%',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -199,8 +200,16 @@ class StatusBanner extends StatelessWidget {
 class ReferenceTiles extends StatelessWidget {
   final int count;
   final int? highlightedIndex;
+  final List<Uint8List?> previews;
+  final ValueChanged<int>? onTapReference;
 
-  const ReferenceTiles({super.key, required this.count, this.highlightedIndex});
+  const ReferenceTiles({
+    super.key,
+    required this.count,
+    this.highlightedIndex,
+    this.previews = const <Uint8List?>[],
+    this.onTapReference,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -209,32 +218,82 @@ class ReferenceTiles extends StatelessWidget {
       children: List.generate(3, (index) {
         final saved = index < count;
         final highlighted = index == highlightedIndex;
+        final preview = index < previews.length ? previews[index] : null;
+        final canTap = saved && onTapReference != null;
         return Expanded(
-          child: Container(
-            height: 76,
-            margin: EdgeInsets.only(right: index == 2 ? 0 : 8),
-            decoration: BoxDecoration(
-              color: highlighted
-                  ? colors.errorContainer.withValues(alpha: 0.65)
-                  : colors.surfaceContainerHighest.withValues(alpha: 0.55),
-              border: Border.all(
-                color: highlighted ? colors.error : colors.outlineVariant,
-              ),
+          child: Padding(
+            padding: EdgeInsets.only(right: index == 2 ? 0 : 8),
+            child: InkWell(
+              onTap: canTap ? () => onTapReference!(index) : null,
               borderRadius: BorderRadius.circular(16),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  saved ? Icons.draw : Icons.add,
-                  size: 20,
-                  color: highlighted ? colors.error : colors.onSurfaceVariant,
+              child: Container(
+                height: 82,
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  color: highlighted
+                      ? colors.errorContainer.withValues(alpha: 0.65)
+                      : preview != null
+                      ? Colors.white
+                      : colors.surfaceContainerHighest.withValues(alpha: 0.55),
+                  border: Border.all(
+                    color: highlighted ? colors.error : colors.outlineVariant,
+                    width: highlighted ? 1.8 : 1.0,
+                  ),
+                  borderRadius: BorderRadius.circular(16),
                 ),
-                Text(
-                  'Reference ${index + 1}',
-                  style: Theme.of(context).textTheme.labelSmall,
-                ),
-              ],
+                child: preview != null
+                    ? Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(4, 4, 4, 20),
+                            child: Image.memory(
+                              preview,
+                              fit: BoxFit.contain,
+                              gaplessPlayback: true,
+                            ),
+                          ),
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 2,
+                                horizontal: 4,
+                              ),
+                              color: colors.surface.withValues(alpha: 0.88),
+                              child: Text(
+                                canTap
+                                    ? 'Ref ${index + 1} · Tap to redo'
+                                    : 'Reference ${index + 1}',
+                                textAlign: TextAlign.center,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelSmall
+                                    ?.copyWith(fontSize: 10),
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    : Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          Icon(
+                            saved ? Icons.draw : Icons.add,
+                            size: 20,
+                            color: highlighted
+                                ? colors.error
+                                : colors.onSurfaceVariant,
+                          ),
+                          Text(
+                            'Reference ${index + 1}',
+                            style: Theme.of(context).textTheme.labelSmall,
+                          ),
+                        ],
+                      ),
+              ),
             ),
           ),
         );
